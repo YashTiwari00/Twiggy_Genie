@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "codegraph": {
+      "command": "npx",
+      "args": ["--no-install", "codegraph-mcp", "--workspace", ".", "--exclude", "node_modules", "--exclude", "1797832421911-twiggy_genie_v1", "--graph-only"],
+      "env": { "CODEGRAPH_TELEMETRY": "0" }
+    }
+  }
+}

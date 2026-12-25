@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f1e7d3">
+  <title>Twiggy Genie: food that fits you</title>
+  <meta name="description" content="Find food that fits your diet, allergens and budget, then review and track your order.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Yeseva+One&family=Archivo:wght@400;500;600;700&family=Archivo+Narrow:wght@600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="page-glow" aria-hidden="true"></div>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Twiggy Genie home"><span class="brand-mark">T</span><span>Twiggy <em>Genie</em></span></a>
+      <div class="top-actions"><span class="security-note">Your food profile, your rules</span><button id="signOut" class="text-button hidden" type="button">Sign out</button></div>
+    </header>
+    <section class="intro"><h1>Find food that fits.</h1><p>Tell Genie what you’re craving. Your diet, allergens and budget guide every order.</p></section>
+    <div id="notice" class="notice hidden" role="status" aria-live="polite"></div>
+    <section class="workspace">
+      <div class="left-column">
+        <section id="profilePanel" class="panel profile-panel" aria-labelledby="profileTitle">
+          <div class="panel-heading"><h2 id="profileTitle">Your food profile</h2><span id="profileState" class="state-pill">Set up profile</span></div>
+          <div id="savedProfile" class="saved-profile hidden"></div>
+          <div id="profileFields" class="profile-fields">
+            <div class="field-grid">
+              <label>City<select id="city"><option>Bengaluru</option><option>Mumbai</option><option>Delhi</option><option>Hyderabad</option><option>Chennai</option><option>Pune</option></select></label>
+              <label>Food preference<select id="diet"><option value="veg">Vegetarian</option><option value="jain">Jain</option><option value="eggetarian">Eggetarian</option><option value="nonveg">No restriction</option></select></label>
+              <label>Budget (₹)<input id="budget" type="number" value="500" min="1" inputmode="numeric"></label>
+              <label>Allergens<input id="allergens" placeholder="e.g. peanuts, shellfish"></label>
+              <label class="address-field">Delivery address<input id="address" placeholder="Street and area"></label>
+            </div>
+            <div id="authFields" class="auth-fields"><label>Email<input id="email" type="email" autocomplete="email" placeholder="you@example.com"></label><label>Password<input id="password" type="password" autocomplete="current-password" minlength="8" placeholder="At least 8 characters"></label></div>
+            <div id="authActions" class="profile-actions"><button id="start" class="button primary" type="button">Create account</button><button id="login" class="button outline" type="button">Sign in</button></div>
+            <div id="editActions" class="profile-actions hidden"><button id="saveProfile" class="button primary" type="button">Save preferences</button><button id="cancelEdit" class="button outline" type="button">Cancel</button></div>
+          </div>
+          <button id="editProfile" class="text-button hidden" type="button">Edit food profile</button>
+        </section>
+        <section class="panel chat-panel" aria-labelledby="chatTitle">
+          <div class="panel-heading chat-heading"><h2 id="chatTitle">Ask Genie</h2><span id="chatMode" class="mode-pill">Sign in to begin</span></div>
+          <div id="messages" class="messages" role="log" aria-live="polite"><div class="bubble genie"><span class="bubble-mark">G</span><span>Hi! What are you craving? Tell me your budget or how soon you’d like it.</span></div></div>
+          <div id="toolTrace" class="tool-trace hidden" aria-live="polite"></div>
+          <div id="results" class="results"></div>
+          <div id="suggestions" class="suggestions"><button type="button" data-prompt="Spicy vegetarian food under ₹300">Spicy under ₹300</button><button type="button" data-prompt="Show me dinner without peanuts">No peanuts, please</button><button type="button" data-prompt="What can arrive in 30 minutes?">Food in 30 minutes</button></div>
+          <form id="chatForm" class="composer"><label class="sr-only" for="prompt">Message Genie</label><input id="prompt" autocomplete="off" placeholder="Try: spicy vegetarian under ₹300…"><button id="send" class="send" type="submit" aria-label="Send message">↑</button></form>
+          <p class="composer-note">Genie checks your saved food preferences before anything reaches the cart.</p>
+        </section>
+      </div>
+      <aside class="right-column">
+        <section class="panel cart-panel" aria-labelledby="cartTitle"><div class="panel-heading"><h2 id="cartTitle">Your cart</h2><span id="cartCount" class="count">0</span></div><div id="cartItems" class="cart-items"><div class="empty-cart"><p>Your cart is empty.</p><small>Ask Genie for ideas or explore a match.</small></div></div><div class="cart-footer"><div class="total-row"><span>Subtotal</span><strong id="total">₹0</strong></div><div class="budget-row">Your cart limit <strong id="budgetLimit">₹500</strong></div><div id="eta" class="eta">Delivery estimate appears here</div><button id="preview" class="button primary full" type="button" disabled>Review order</button><div id="orderMessage" class="order-message" role="status" aria-live="polite"></div></div></section>
+        <section id="tracking" class="panel tracking-panel hidden" aria-labelledby="trackingTitle"><h2 id="trackingTitle">Your order</h2><p id="trackingId" class="tracking-id"></p><div class="tracking-line"><span id="trackingStatus" class="tracking-status">Placed</span><span id="trackingEta"></span></div><div class="tracking-actions"><button id="refreshOrder" class="button outline" type="button">Refresh status</button><button id="cancelOrder" class="text-button" type="button">Cancel order</button></div></section>
+      </aside>
+    </section>
+    <footer><span>Twiggy Genie</span><span>Food that fits your profile.</span></footer>
+  </main>
+  <dialog id="modal" class="modal" aria-labelledby="modalTitle"><div class="modal-card"><button id="closeModal" class="modal-close" type="button" aria-label="Close preview">×</button><h2 id="modalTitle">Review your order</h2><div id="previewBody"></div><button id="confirm" class="button primary full" type="button">Yes, place my order</button><p class="fine-print">Nothing is ordered until you confirm. Orders over ₹2,000 ask twice.</p></div></dialog>
+  <script src="/app.js"></script>
+</body>
+</html>
