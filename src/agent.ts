@@ -121,6 +121,56 @@ function loadConversation(userId: string, sessionId: string): ProviderMessage[] 
 }
 
 type CatalogueReference = { id: string; name: string; restaurant_id?: string };
+type OfferedDish = CatalogueReference & { restaurant_id: string; restaurant_name: string; price: number };
+
+function recentOffers(userId: string, sessionId: string): {
+  dishes: OfferedDish[]; budget: number | null; eta: number | null;
+} | null {
+  const record = db.prepare(
+    `SELECT content FROM chat_messages
+     WHERE user_id = ? AND session_id = ? AND role = 'tool'
+       AND content LIKE '{"offered_dishes":%'
+     ORDER BY id DESC LIMIT 1`,
+  ).get(userId, sessionId) as { content: string } | undefined;
+  if (!record) return null;
+  try {
+    const parsed = JSON.parse(record.content) as {
+      offered_dishes?: OfferedDish[]; budget?: number | null; eta?: number | null;
+    };
+    if (!Array.isArray(parsed.offered_dishes)) return null;
+    return {
+      dishes: parsed.offered_dishes.filter((dish) =>
+        typeof dish.id === 'string' && typeof dish.name === 'string' &&
+        typeof dish.restaurant_id === 'string' && typeof dish.restaurant_name === 'string' &&
+        typeof dish.price === 'number'),
+      budget: typeof parsed.budget === 'number' ? parsed.budget : null,
+      eta: typeof parsed.eta === 'number' ? parsed.eta : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveOffers(userId: string, sessionId: string, dishes: OfferedDish[], budget: number | null, eta: number | null) {
+  saveMessage(userId, sessionId, {
+    role: 'tool', content: JSON.stringify({ offered_dishes: dishes, budget, eta }),
+  });
+}
+
+function normalizeChoice(text: string) {
+  return text.toLowerCase().normalize('NFKC').replace(/\bfrom\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+function selectedOffer(request: string, offers: OfferedDish[]) {
+  const normalized = normalizeChoice(request);
+  const numbered = normalized.match(/^#?(\d+)$/);
+  if (numbered) return offers[Number(numbered[1]) - 1] ? [offers[Number(numbered[1]) - 1]] : [];
+  const withRestaurant = offers.filter((dish) =>
+    normalizeChoice(`${dish.name} ${dish.restaurant_name}`) === normalized);
+  if (withRestaurant.length) return withRestaurant;
+  return offers.filter((dish) => normalizeChoice(dish.name) === normalized);
+}
 
 function recentCatalogue(userId: string, sessionId: string) {
   const records = db.prepare(
@@ -179,7 +229,7 @@ function requestedEta(message: string) {
 function cartEditRequested(message: string) {
   const text = message.trim();
   const action = '(?:add|put|order|buy|make|change|set|increase|decrease|remove|delete|swap|replace)';
-  return new RegExp(`^(?:(?:please|can you|could you|would you|i want to|i would like to|i need you to)\\s+)?${action}\\b`, 'i').test(text);
+  return new RegExp(`^(?:(?:please|can you|could you|would you|i want to|i would like to|i'd like to|i need you to)\\s+)?${action}\\b`, 'i').test(text);
 }
 
 function allowedTurnTools(message: string, tools: ReturnType<typeof createUserTools>) {
@@ -224,9 +274,13 @@ function foodList(message: string, user: AuthenticatedProfile, dishes: MenuChoic
     (!vegetarian || dish.veg_type === 'veg') &&
     (keywords.length === 0 || keywords.some((word) => dish.name.toLowerCase().includes(word))));
   const unique = [...new Map(matches.map((dish) => [dish.id, dish])).values()].slice(0, 8);
-  if (!unique.length) return 'I could not find a matching dish in the menus I checked. Try another dish or adjust your filters.';
-  return `Here are matching dishes from the menus I checked:\n${unique.map((dish, index) =>
-    `${index + 1}. ${dish.name} — ${restaurants.get(dish.restaurant_id) ?? 'Restaurant'} — ₹${dish.price}`).join('\n')}\nTell me which dish to add to your cart.`;
+  const offered = unique.map((dish) => ({
+    id: dish.id, name: dish.name, restaurant_id: dish.restaurant_id,
+    restaurant_name: restaurants.get(dish.restaurant_id) ?? 'Restaurant', price: dish.price,
+  }));
+  if (!offered.length) return { reply: 'I could not find a matching dish in the menus I checked. Try another dish or adjust your filters.', offered };
+  return { reply: `Here are matching dishes from the menus I checked:\n${offered.map((dish, index) =>
+    `${index + 1}. ${dish.name} — ${dish.restaurant_name} — ₹${dish.price}`).join('\n')}\nTell me which dish to add to your cart.`, offered };
 }
 
 function toolSummary(name: string, result: unknown) {
@@ -326,6 +380,7 @@ export async function runChatTurn(
   const pendingAtTurnStart = state.pending_confirmation_id;
   const priorMessages = loadConversation(user.id, sessionId);
   const catalogue = recentCatalogue(user.id, sessionId);
+  const offers = recentOffers(user.id, sessionId);
 
   if (pendingAtTurnStart && explicitConfirmation(userText)) {
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
@@ -387,9 +442,13 @@ export async function runChatTurn(
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
     try {
       const result = executeUserTool(createUserTools(user), 'get_menu', { restaurant_id: restaurant.id }) as {
-        dishes: Array<{ name: string; price: number }>;
+        dishes: MenuChoice[];
       };
       saveMessage(user.id, sessionId, { role: 'tool', content: JSON.stringify(result) });
+      saveOffers(user.id, sessionId, result.dishes.slice(0, 8).map((dish) => ({
+        id: dish.id, name: dish.name, restaurant_id: dish.restaurant_id,
+        restaurant_name: restaurant.name, price: dish.price,
+      })), requestedBudget(userText), requestedEta(userText));
       const answer = result.dishes.length
         ? `Menu at ${restaurant.name}:\n${result.dishes.slice(0, 8).map((dish, index) =>
           `${index + 1}. ${dish.name} — ₹${dish.price}`).join('\n')}\nTell me which dish to add to your cart.`
@@ -406,28 +465,45 @@ export async function runChatTurn(
     }
   }
 
-  const addRequest = userText.trim().match(/^add\s+(.+?)\s+to\s+(?:my\s+)?cart[.! ]*$/i);
+  const addRequest = userText.trim().match(
+    /^(?:(?:please|can you|could you|would you|i want to|i would like to|i'd like to)\s+)?(?:add|put|order)\s+(.+?)(?:\s+(?:to|in)\s+(?:my\s+)?cart)?[.! ]*$/i,
+  );
   if (addRequest) {
-    const dishes = catalogue.dishes.filter((dish) =>
-      dish.name.toLowerCase() === addRequest[1].trim().toLowerCase());
-    if (dishes.length === 1) {
+    const requestedDish = addRequest[1].trim();
+    const selection = offers ? selectedOffer(requestedDish, offers.dishes) : [];
+    const oldExact = !offers ? catalogue.dishes.filter((dish) =>
+      normalizeChoice(dish.name) === normalizeChoice(requestedDish)) : [];
+    const chosen = selection.length === 1 ? selection[0] :
+      oldExact.length === 1 ? oldExact[0] : null;
+    const genericRequest = /^(?:one|some|a|an|something|this|that|it|another|any)\b.*\b(?:dish|food|meal)\b/i.test(requestedDish);
+    if (!chosen && (offers || !genericRequest)) {
       saveMessage(user.id, sessionId, { role: 'user', content: userText });
+      const answer = selection.length > 1 || oldExact.length > 1
+        ? 'More than one dish matches that name. Please include the restaurant from the list.'
+        : 'I could not match that dish to the choices shown. Please choose an exact dish and restaurant from the list, or ask me to search again.';
+      return finishTurn(user.id, sessionId, answer, [], startedAt);
+    }
+    if (chosen) {
+      saveMessage(user.id, sessionId, { role: 'user', content: userText });
+      const args = {
+        dish_id: chosen.id, quantity: 1,
+        ...(offers?.budget != null ? { max_total: offers.budget } : {}),
+        ...(offers?.eta != null ? { max_eta: offers.eta } : {}),
+      };
       try {
-        const result = executeUserTool(createUserTools(user), 'add_to_cart', {
-          dish_id: dishes[0].id, quantity: 1,
-        }) as { total: number };
+        const result = executeUserTool(createUserTools(user), 'add_to_cart', args) as { total: number };
         writeConfirmationState(user.id, sessionId, {
           pending_confirmation_id: null, pending_total: null, approval_stage: 0,
         });
         return finishTurn(user.id, sessionId,
-          `${dishes[0].name} added to your cart. Total ₹${result.total}. Review your cart before ordering.`, [{
-            tool: 'add_to_cart', arguments: { dish_id: dishes[0].id, quantity: 1 },
+          `${chosen.name} added to your cart. Total ₹${result.total}. Review your cart before ordering.`, [{
+            tool: 'add_to_cart', arguments: args,
             summary: toolSummary('add_to_cart', result), ok: true,
           }], startedAt);
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Could not add that dish.';
         return finishTurn(user.id, sessionId, message, [{
-          tool: 'add_to_cart', arguments: { dish_id: dishes[0].id, quantity: 1 },
+          tool: 'add_to_cart', arguments: args,
           summary: message, ok: false,
         }], startedAt);
       }
@@ -642,7 +718,9 @@ export async function runChatTurn(
     answer = 'I need one more step to finish that. Please check the cart and tell me what you would like to do next.';
   }
   if (discovery && menuChoices.length) {
-    answer = foodList(userText, user, menuChoices, foundRestaurants);
+    const list = foodList(userText, user, menuChoices, foundRestaurants);
+    answer = list.reply;
+    saveOffers(user.id, sessionId, list.offered, requestedBudget(userText), requestedEta(userText));
   }
   if (shownPreview && state.pending_confirmation_id) {
     answer = shownPreview;

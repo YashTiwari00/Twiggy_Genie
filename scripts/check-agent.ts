@@ -146,6 +146,39 @@ try {
   assert.match(searchOnly.reply, /Here are matching dishes from the menus I checked:/);
   assert.ok(searchOnly.tool_trace.some((entry: { tool: string; ok: boolean }) => entry.tool === 'get_menu' && entry.ok));
   assert.equal((await call('GET', '/api/cart', searchOnlyToken)).body.items.length, 0);
+
+  const namedChoice = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d
+    JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.name = 'Chaat Hub 1' AND d.name = 'Medu Vada (Large)'`).get() as {
+    id: string; restaurant_id: string;
+  };
+  assert.ok(namedChoice);
+  const choiceToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  script(
+    tool('search_restaurants', { query: 'Chaat Hub 1', veg: true, max_price: 300 }),
+    tool('get_menu', { restaurant_id: namedChoice.restaurant_id }),
+    say('Here are dishes.'),
+  );
+  const choiceList = await chat(choiceToken, 'Spicy vegetarian food under ₹300');
+  assert.match(choiceList.reply, /Medu Vada \(Large\) — Chaat Hub 1 — ₹/);
+  const callsBeforeSelection = providerRequests.length;
+  const wrongChoice = await chat(choiceToken, 'add aloo paratha combo dosa co 25', choiceList.session_id);
+  assert.match(wrongChoice.reply, /could not match/i);
+  assert.equal(wrongChoice.tool_calls, 0);
+  assert.equal((await call('GET', '/api/cart', choiceToken)).body.items.length, 0);
+  const exactChoice = await chat(choiceToken, 'add medu vada large chaat hub 1', choiceList.session_id);
+  assert.equal(exactChoice.tool_trace[0].tool, 'add_to_cart');
+  assert.equal(exactChoice.tool_trace[0].ok, true);
+  assert.equal(exactChoice.tool_trace[0].arguments.dish_id, namedChoice.id);
+  assert.equal(providerRequests.length, callsBeforeSelection, 'A displayed choice should not use the provider');
+  const selectedCart = (await call('GET', '/api/cart', choiceToken)).body;
+  assert.equal(selectedCart.items.length, 1);
+  assert.equal(selectedCart.items[0].id, namedChoice.id);
+  assert.ok(selectedCart.total <= 300);
+  const overBudgetChoice = await chat(choiceToken, 'add medu vada large chaat hub 1', choiceList.session_id);
+  assert.equal(overBudgetChoice.tool_trace[0].ok, false);
+  assert.equal((await call('GET', '/api/cart', choiceToken)).body.items[0].quantity, 1);
+
   script(tool('add_to_cart', { dish_id: safe.id }), say('Here are ideas.'));
   const advice = await chat(searchOnlyToken, 'What should I order?');
   assert.equal(advice.tool_trace[0].ok, false);
