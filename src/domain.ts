@@ -276,9 +276,14 @@ export function searchRestaurants(
 ) {
   const candidates = rows<RestaurantRow>(
     `SELECT * FROM restaurants
-     WHERE city = ? AND is_open = 1 AND (name LIKE ? OR cuisine LIKE ?)
+     WHERE city = ? AND is_open = 1 AND (
+       name LIKE ? OR cuisine LIKE ? OR EXISTS (
+         SELECT 1 FROM dishes WHERE dishes.restaurant_id = restaurants.id AND dishes.name LIKE ?
+       )
+     )
      ORDER BY rating DESC`,
     user.city,
+    `%${query}%`,
     `%${query}%`,
     `%${query}%`,
   );
@@ -292,10 +297,14 @@ export function searchRestaurants(
     }
     if (filters.min_rating && restaurant.rating < filters.min_rating) return [];
 
+    const restaurantMatchesQuery = restaurant.name.toLowerCase().includes(query.toLowerCase()) ||
+      restaurant.cuisine.toLowerCase().includes(query.toLowerCase());
+
     const safeDishes = getMenu(restaurant.id).filter((dish) => {
       try {
         checkDish(user, dish);
         return (
+          (restaurantMatchesQuery || dish.name.toLowerCase().includes(query.toLowerCase())) &&
           (!filters.veg || dish.veg_type === 'veg') &&
           (!filters.max_price || dish.price <= filters.max_price)
         );
@@ -335,6 +344,7 @@ export function addToCart(
   dishId: string,
   quantity = 1,
   maxTotal?: number,
+  maxEta?: number,
 ) {
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
     throw new Error('Quantity must be between 1 and 20.');
@@ -343,8 +353,8 @@ export function addToCart(
   const dishRow = row<DishRow>('SELECT * FROM dishes WHERE id = ?', dishId);
   if (!dishRow) throw new Error('Dish not found.');
   const dish = parseDish(dishRow);
-  const restaurant = row<{ is_open: number; city: string }>(
-    'SELECT is_open, city FROM restaurants WHERE id = ?',
+  const restaurant = row<{ is_open: number; city: string; lat: number; lng: number }>(
+    'SELECT is_open, city, lat, lng FROM restaurants WHERE id = ?',
     dish.restaurant_id,
   );
   if (!restaurant?.is_open) throw new Error('This restaurant is closed.');
@@ -352,6 +362,20 @@ export function addToCart(
     throw new Error('This restaurant does not deliver to your profile city.');
   }
   checkDish(user, dish);
+
+  if (maxEta !== undefined) {
+    if (!Number.isFinite(maxEta) || maxEta <= 0) {
+      throw new Error('Requested delivery time must be greater than zero.');
+    }
+    const location = locationFor(user);
+    const dishEta = dish.prep_minutes + Math.round(
+      haversine(location.lat, location.lng, restaurant.lat, restaurant.lng) / 0.35,
+    );
+    const nextEta = Math.max(viewCart(user).eta_minutes, dishEta);
+    if (nextEta > maxEta) {
+      throw new Error(`This dish would take about ${nextEta} minutes, above your ${maxEta}-minute limit.`);
+    }
+  }
 
   if (maxTotal !== undefined && (!Number.isFinite(maxTotal) || maxTotal <= 0)) {
     throw new Error('Requested cart budget must be greater than zero.');
@@ -423,15 +447,16 @@ export function setCartQuantity(
   dishId: string,
   quantity: number,
   maxTotal?: number,
+  maxEta?: number,
 ) {
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > 20) {
     throw new Error('Quantity must be between 0 and 20.');
   }
   const existing = viewCart(user).items.find((item) => item.id === dishId);
   if (quantity === 0) return removeFromCart(user, dishId);
-  if (!existing) return addToCart(user, dishId, quantity, maxTotal);
+  if (!existing) return addToCart(user, dishId, quantity, maxTotal, maxEta);
   if (quantity > existing.quantity) {
-    return addToCart(user, dishId, quantity - existing.quantity, maxTotal);
+    return addToCart(user, dishId, quantity - existing.quantity, maxTotal, maxEta);
   }
   if (maxTotal !== undefined && viewCart(user).total - existing.price * (existing.quantity - quantity) > maxTotal) {
     throw new Error(`This would exceed your requested cart budget of ₹${maxTotal}.`);

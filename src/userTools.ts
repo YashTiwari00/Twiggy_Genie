@@ -75,7 +75,7 @@ export function createUserTools(user: AuthenticatedProfile): UserTool[] {
     {
       name: 'search_restaurants',
       description:
-        'Search open restaurants in the user city, filtered against safe menu options.',
+        'Search open restaurants by restaurant name, cuisine, or dish name in the user city, filtered against safe menu options.',
       inputSchema: {
         query: z.string().optional(),
         cuisine: z.string().optional(),
@@ -105,10 +105,11 @@ export function createUserTools(user: AuthenticatedProfile): UserTool[] {
         dish_id: z.string(),
         quantity: z.number().int().min(1).max(20).default(1),
         max_total: z.number().positive().optional(),
+        max_eta: z.number().positive().optional(),
       },
       outputSchema: cartOutput,
       run: (args) =>
-        addToCart(user, args.dish_id, args.quantity, args.max_total),
+        addToCart(user, args.dish_id, args.quantity, args.max_total, args.max_eta),
     },
     {
       name: 'view_cart',
@@ -131,9 +132,10 @@ export function createUserTools(user: AuthenticatedProfile): UserTool[] {
         dish_id: z.string(),
         quantity: z.number().int().min(0).max(20),
         max_total: z.number().positive().optional(),
+        max_eta: z.number().positive().optional(),
       },
       outputSchema: cartOutput,
-      run: (args) => setCartQuantity(user, args.dish_id, args.quantity, args.max_total),
+      run: (args) => setCartQuantity(user, args.dish_id, args.quantity, args.max_total, args.max_eta),
     },
     {
       name: 'preview_order',

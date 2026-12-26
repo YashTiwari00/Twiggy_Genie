@@ -64,6 +64,9 @@ try {
   expectStatus(await call('GET', `/api/restaurants/${safe.restaurant_id}/menu`), 401);
   const menu = expectStatus(await call('GET', `/api/restaurants/${safe.restaurant_id}/menu`, token), 200);
   assert.ok(menu.dishes.some((dish: { id: string }) => dish.id === safe.id));
+  const safeDishName = menu.dishes.find((dish: { id: string }) => dish.id === safe.id).name as string;
+  const byDish = expectStatus(await call('GET', `/api/restaurants?q=${encodeURIComponent(safeDishName)}`, token), 200);
+  assert.ok(byDish.restaurants.some((restaurant: { id: string }) => restaurant.id === safe.restaurant_id));
   assert.ok(menu.dishes.every((dish: { veg_type: string; allergens: string[] }) =>
     dish.veg_type === 'veg' && !dish.allergens.some((allergen) => allergen.toLowerCase().startsWith('peanut'))));
   const restaurants = expectStatus(await call('GET', '/api/restaurants', token), 200);

@@ -7,10 +7,11 @@ import path from 'node:path';
 const directory = mkdtempSync(path.join(tmpdir(), 'twiggy-phase3-'));
 process.env.DATABASE_PATH = path.join(directory, 'check.db');
 process.env.TWIGGY_NO_LISTEN = '1';
+const { db } = await import('../src/db.js');
+// db loads local .env during import; clear provider settings after that step so
+// the missing-key assertion is deterministic even when a developer has a key.
 delete process.env.GENIE_API_KEY;
 delete process.env.GENIE_MODEL;
-
-const { db } = await import('../src/db.js');
 const { app } = await import('../src/server.js');
 
 type Message = { content?: string | null; invalid_response?: boolean; tool_calls?: Array<{
@@ -119,6 +120,28 @@ try {
   assert.equal((await call('GET', '/api/cart', tokenA)).body.budget_limit, 300);
   assert.equal(scripted.length, 0);
   assert.ok(providerRequests[0].tools.some((entry: { function: { name: string } }) => entry.function.name === 'set_cart_quantity'));
+
+  const tokenC = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  const restaurantName = (db.prepare('SELECT name FROM restaurants WHERE id = ?').get(safe.restaurant_id) as { name: string }).name;
+  const dishName = (db.prepare('SELECT name FROM dishes WHERE id = ?').get(safe.id) as { name: string }).name;
+  script(tool('search_restaurants', { query: restaurantName }), say(`Try ${restaurantName}.`));
+  const namedSearch = await chat(tokenC, `Find ${restaurantName}`);
+  const namedMenu = await chat(tokenC, `Give me the menu of ${restaurantName}`, namedSearch.session_id);
+  assert.equal(namedMenu.tool_trace[0].tool, 'get_menu');
+  assert.equal(namedMenu.tool_trace[0].ok, true);
+  assert.ok(namedMenu.reply.includes(dishName));
+  const namedAdd = await chat(tokenC, `Add ${dishName} to my cart`, namedSearch.session_id);
+  assert.equal(namedAdd.tool_trace[0].tool, 'add_to_cart');
+  assert.equal(namedAdd.tool_trace[0].ok, true);
+  assert.equal((await call('GET', '/api/cart', tokenC)).body.items[0].id, safe.id);
+
+  const etaToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  script(tool('add_to_cart', { dish_id: safe.id }), say('That dish cannot meet the delivery limit.'));
+  const tooSlow = await chat(etaToken, 'Add a vegetarian dish that arrives in 1 minute');
+  assert.equal(tooSlow.tool_trace[0].tool, 'add_to_cart');
+  assert.equal(tooSlow.tool_trace[0].ok, false);
+  assert.match(tooSlow.tool_trace[0].summary, /minute limit/);
+  assert.equal((await call('GET', '/api/cart', etaToken)).body.items.length, 0);
 
   script(say('No preview to confirm.'));
   const wrongSession = await chat(tokenB, 'yes', first.session_id);

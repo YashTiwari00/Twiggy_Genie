@@ -1,0 +1,9 @@
+{
+  "build": {
+    "buildCommand": "npm run build"
+  },
+  "deploy": {
+    "startCommand": "node dist/src/server.js",
+    "healthcheckPath": "/health"
+  }
+}

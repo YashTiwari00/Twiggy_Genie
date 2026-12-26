@@ -148,17 +148,106 @@ function storeToken(value) {
   notice('');
 }
 
-function addBubble(text, author = 'genie') {
+function appendInlineReply(parent, text) {
+  const pattern = /\*\*([^*]+)\*\*/g;
+  let cursor = 0;
+  for (const match of text.matchAll(pattern)) {
+    parent.append(document.createTextNode(text.slice(cursor, match.index)));
+    const strong = document.createElement('strong');
+    strong.textContent = match[1];
+    parent.append(strong);
+    cursor = match.index + match[0].length;
+  }
+  parent.append(document.createTextNode(text.slice(cursor)));
+}
+
+function labelReplyItem(item) {
+  const name = item.querySelector('.reply-item-title');
+  if (!name) return;
+  const details = [...item.querySelectorAll('.reply-meta > span')].map((detail) => detail.textContent);
+  item.setAttribute('aria-label', [name.textContent, ...details].join(', '));
+}
+
+function renderGenieReply(text) {
+  const content = document.createElement('div');
+  content.className = 'reply-content';
+  const normalized = String(text).replace(/\\\*/g, '*').replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+(?=\d{1,2}\.\s+(?:\*\*)?\S)/g, '\n')
+    .replace(/[ \t]+(?=(?:Would you like|Which one|Which restaurant|Want to see|Should I)\b)/gi, '\n\n');
+  let list = null;
+  let listType = '';
+  let latestOrderedItem = null;
+  for (const rawLine of normalized.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const ordered = line.match(/^\d{1,2}\.\s+(.+)$/);
+    const bullet = line.match(/^[-•*]\s+(.+)$/);
+    if (bullet && latestOrderedItem && /^(?:Cuisine|Rating|ETA):/i.test(bullet[1])) {
+      let meta = latestOrderedItem.querySelector('.reply-meta');
+      if (!meta) {
+        meta = document.createElement('span');
+        meta.className = 'reply-meta';
+        latestOrderedItem.append(meta);
+      }
+      const detail = document.createElement('span');
+      detail.textContent = bullet[1];
+      meta.append(detail);
+      labelReplyItem(latestOrderedItem);
+      continue;
+    }
+    if (ordered || bullet) {
+      const type = ordered ? 'ol' : 'ul';
+      if (!list || listType !== type) {
+        list = document.createElement(type);
+        list.className = 'reply-list';
+        content.append(list);
+        listType = type;
+      }
+      const item = document.createElement('li');
+      const itemText = (ordered || bullet)[1];
+      const parts = itemText.split(/\s+-\s+(?=(?:Cuisine|Rating|ETA):)/i);
+      if (parts.length > 1) {
+        const name = document.createElement('strong');
+        name.className = 'reply-item-title';
+        name.textContent = parts[0].replace(/^\*\*|\*\*$/g, '');
+        const meta = document.createElement('span');
+        meta.className = 'reply-meta';
+        for (const part of parts.slice(1)) {
+          const detail = document.createElement('span');
+          detail.textContent = part;
+          meta.append(detail);
+        }
+        item.append(name, meta);
+      } else {
+        appendInlineReply(item, itemText);
+        if (ordered) item.querySelector('strong')?.classList.add('reply-item-title');
+      }
+      labelReplyItem(item);
+      list.append(item);
+      latestOrderedItem = ordered ? item : null;
+      continue;
+    }
+    list = null;
+    listType = '';
+    latestOrderedItem = null;
+    const paragraph = document.createElement('p');
+    appendInlineReply(paragraph, line);
+    content.append(paragraph);
+  }
+  return content;
+}
+
+function addBubble(text, author = 'genie', formatted = false) {
   const bubble = document.createElement('div');
-  bubble.className = `bubble ${author}`;
+  bubble.className = `bubble ${author}${formatted ? ' formatted' : ''}`;
   if (author === 'genie') {
     const mark = document.createElement('span');
     mark.className = 'bubble-mark';
     mark.textContent = 'G';
     bubble.append(mark);
   }
-  const content = document.createElement('span');
-  content.textContent = text;
+  const content = formatted ? renderGenieReply(text) : document.createElement('span');
+  if (!formatted) content.textContent = text;
   bubble.append(content);
   $('#messages').append(bubble);
   $('#messages').scrollTop = $('#messages').scrollHeight;
@@ -184,7 +273,16 @@ function showTrace(trace) {
 function invalidatePreview() {
   directConfirmation = null;
   directSecondConfirmation = false;
+  $('#previewError').textContent = '';
+  $('#previewError').classList.add('hidden');
   if ($('#modal').open) $('#modal').close();
+}
+
+function showPreviewError(message) {
+  const error = $('#previewError');
+  error.textContent = message;
+  error.classList.remove('hidden');
+  error.focus();
 }
 
 function renderCart(nextCart) {
@@ -221,16 +319,19 @@ function requestedBudget(text) {
 }
 
 async function showLocalCatalogueMatches(text) {
+  const requestToken = token;
   const budget = requestedBudget(text);
   const eta = text.match(/(?:within|in|under)\s+(\d+)\s*(?:min|minutes)/i)?.[1];
   const params = new URLSearchParams();
   if (budget) params.set('max_price', String(budget));
   if (eta) params.set('max_eta', eta);
   const { restaurants } = await api(`/api/restaurants?${params}`);
+  if (token !== requestToken) return;
   const menus = await Promise.all(restaurants.slice(0, 12).map(async (restaurant) => {
     const menu = await api(`/api/restaurants/${encodeURIComponent(restaurant.id)}/menu`);
     return menu.dishes.map((dish) => ({ ...dish, restaurant_name: restaurant.name }));
   }));
+  if (token !== requestToken) return;
   const asksMild = /less spicy|mild/i.test(text);
   const asksSpicy = /spicy|hot/i.test(text) && !asksMild;
   const dishes = menus.flat().filter((dish) =>
@@ -277,11 +378,14 @@ function showDishResults(items, budget) {
 async function sendChat(message) {
   if (!token) { notice('Create an account or sign in to use your food profile.', true); return; }
   if (busy || !message.trim()) return;
+  const requestToken = token;
   busy = true;
   $('#send').disabled = true;
   $('#prompt').disabled = true;
   $('#prompt').value = '';
   $('#results').replaceChildren();
+  showTrace([]);
+  notice('');
   addBubble(message, 'user');
   const thinking = document.createElement('div');
   thinking.className = 'thinking';
@@ -289,10 +393,11 @@ async function sendChat(message) {
   $('#messages').append(thinking);
   try {
     const reply = await api('/api/chat', { method: 'POST', body: JSON.stringify({ message, session_id: sessionId || undefined }) });
+    if (token !== requestToken) return;
     sessionId = reply.session_id;
     sessionStorage.setItem('twiggy-chat-session', sessionId);
     showTrace(reply.tool_trace || []);
-    addBubble(reply.reply);
+    addBubble(reply.reply, 'genie', true);
     if (reply.order_id) await setTrackedOrder(reply.order_id);
     invalidatePreview();
     await loadCart();
@@ -300,12 +405,17 @@ async function sendChat(message) {
     $('#chatMode').classList.add('ready');
     notice('');
   } catch (error) {
+    if (token !== requestToken) return;
+    let recovered = false;
     if (error.status === 503 && /GENIE_API_KEY|GENIE_MODEL/.test(error.message)) {
-      try { await showLocalCatalogueMatches(message); }
+      try { await showLocalCatalogueMatches(message); recovered = true; }
       catch (fallbackError) { notice(fallbackError.message, true); }
     } else {
       notice(error.message, true);
-      addBubble('I could not complete that request. Please try again.');
+    }
+    if (!recovered && token) {
+      $('#prompt').value = message;
+      addBubble('I could not complete that request. Your message is ready to retry.');
     }
   } finally {
     thinking.remove();
@@ -347,6 +457,8 @@ async function setTrackedOrder(id) {
 function openPreview(preview) {
   directConfirmation = preview;
   directSecondConfirmation = false;
+  $('#previewError').textContent = '';
+  $('#previewError').classList.add('hidden');
   $('#previewBody').innerHTML = preview.items.map((item) => `<div class="preview-line"><span>${escapeHtml(item.name)} × ${item.quantity}</span><strong>${money(item.line_total)}</strong></div>`).join('');
   $('#previewBody').insertAdjacentHTML('beforeend', `<div class="preview-line preview-total"><span>Total, about ${preview.eta_minutes} minutes</span><strong>${money(preview.total)}</strong></div>`);
   if (preview.requires_extra_confirmation) {
@@ -442,6 +554,11 @@ $('#preview').addEventListener('click', async () => {
 });
 $('#closeModal').addEventListener('click', () => $('#modal').close());
 $('#modal').addEventListener('click', (event) => { if (event.target === $('#modal')) $('#modal').close(); });
+$('#modal').addEventListener('close', () => {
+  directConfirmation = null;
+  directSecondConfirmation = false;
+  $('#confirm').textContent = 'Yes, place my order';
+});
 $('#confirm').addEventListener('click', async () => {
   if (!directConfirmation) return;
   if (directConfirmation.requires_extra_confirmation && !directSecondConfirmation) {
@@ -456,11 +573,19 @@ $('#confirm').addEventListener('click', async () => {
       body: JSON.stringify({ confirmation_id: directConfirmation.confirmation_id, extra_confirmed: directSecondConfirmation }),
     });
     invalidatePreview();
+    $('#orderMessage').textContent = `Order ${order.order_id.slice(0, 8)} placed.`;
     await loadCart();
     await setTrackedOrder(order.order_id);
-    $('#orderMessage').textContent = `Order ${order.order_id.slice(0, 8)} placed.`;
     addBubble(`Order ${order.order_id.slice(0, 8)} placed. Track its status on the right.`);
-  } catch (error) { notice(error.message, true); }
+  } catch (error) {
+    if (!token) return;
+    if (!$('#modal').open || /confirmation is invalid|expired|no longer matches your cart/i.test(error.message)) {
+      invalidatePreview();
+      notice(error.message, true);
+    } else {
+      showPreviewError(error.message);
+    }
+  }
   finally { $('#confirm').disabled = false; }
 });
 $('#refreshOrder').addEventListener('click', refreshOrder);

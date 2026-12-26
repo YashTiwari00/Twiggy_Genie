@@ -6,11 +6,14 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
+    "build": "tsc",
     "typecheck": "tsc --noEmit",
     "check:backend": "tsx scripts/check-backend.ts",
     "check:mcp": "tsx scripts/check-mcp.ts",
     "check:agent": "tsx scripts/check-agent.ts",
-    "eval": "tsx scripts/evaluate.ts"
+    "eval": "tsx scripts/evaluate.ts",
+    "eval:calibrate": "tsx scripts/run-local-eval.ts --calibration",
+    "eval:local": "tsx scripts/run-local-eval.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",

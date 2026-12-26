@@ -21,7 +21,7 @@ Turn the existing browser shell into a clear, responsive food-ordering experienc
 
 ### 4.3 Genie and catalogue flow
 
-- [ ] Connect chat to `/api/chat`, persist its returned session ID for the signed-in user, render replies and actual tool trace, and refresh the cart after turns.
+- [x] Connect chat to `/api/chat`, persist its returned session ID for the signed-in user, render replies and actual tool trace, and refresh the cart after turns.
 - [x] Show useful starter prompts and a clear loading state. Disable duplicate sends while a turn is running.
 - [x] When no model key is configured, clearly label the basic catalogue fallback. Let users add safe menu results through REST without pretending they were model-generated.
 - [ ] Keep tool errors and network errors readable and recoverable.
@@ -42,6 +42,19 @@ Turn the existing browser shell into a clear, responsive food-ordering experienc
 ## Exit gate
 
 The page must work as a complete signed-in ordering flow without manual database work. It must make the absence of a model key obvious, render actual tool trace when chat is configured, keep the cart in sync, require explicit checkout approval, and display order tracking. Desktop and mobile layout checks are required before marking Phase 4 complete.
+
+## Manual browser check for this pass
+
+The user will control the browser. Keep Phase 4 open until the observations below are reported; do not infer a pass from code checks alone.
+
+1. Open the local app, sign in, and send “Spicy vegetarian food under ₹300”. Confirm the restaurants are one numbered list with cuisine, rating, and ETA grouped beneath each name, plus a tool trace below the reply.
+2. In Chrome DevTools, choose a 390 × 844 mobile viewport. Check the chat, composer, profile, cart, and order sections for horizontal scrolling, clipped controls, and unreadable text. Repeat at desktop width.
+3. With DevTools Network set to Offline, submit a message. Confirm an error appears and the same text returns to the composer. Set Network back to Online and send it again.
+4. Use Tab and Shift+Tab through the page, including the order dialog. Confirm the focus outline stays visible. Open a cart preview, close it with Escape, and reopen it; a previous extra confirmation must not carry over.
+5. Change a cart quantity or profile preference, then open a new preview. Confirm its items and total reflect the current cart. An expired confirmation should close the dialog and ask for another preview.
+6. After a restaurant search, request the menu of one restaurant by name. The menu should list actual dishes and show a successful `get menu` trace. Send "Add <exact dish name> to my cart"; the cart should show that dish and an `add to cart` trace.
+
+The user reported the menu and cart path working after the handoff fix. The other browser checks above still need observations before the Phase 4 gate closes.
 
 ## Scope
 
