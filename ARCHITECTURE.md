@@ -11,7 +11,7 @@ Web/API client ─ bearer token┘                         │
 
 The product MCP endpoint and REST routes call the same domain functions. `src/domain.ts` owns identity creation, catalogue search, cart operations, safety checks, preview confirmation, order placement, and order lifecycle behavior. `src/db.ts` owns schema creation and idempotent dataset seeding.
 
-For the proposed hosted setup, the same Fastify service serves the browser, REST API, and MCP endpoint. A single Railway instance mounts `/data` and writes the SQLite database there through `DATABASE_PATH`. This has been prepared and locally build-checked, but hosted persistence and external MCP access still require deployment checks. [Railway volume guidance](https://docs.railway.com/volumes).
+For the hosted setup, the same Fastify service serves the browser, REST API, and MCP endpoint. The intended Railway instance mounts `/data` and writes the SQLite database there through `DATABASE_PATH`. The user reports a live `/health` response and an unauthenticated `/mcp` rejection; the actual volume configuration, persistence after restart, and authenticated hosted MCP flow still require checks. [Railway volume guidance](https://docs.railway.com/volumes).
 
 ```mermaid
 flowchart LR

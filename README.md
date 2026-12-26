@@ -48,15 +48,17 @@ For the required run of at least 25 intents, use `npm run eval:local`. Set `EVAL
 
 An initial one-intent calibration attempt in the development environment reached `/api/chat` but received HTTP 502 from the provider. Two later user-run three-intent calibrations with OpenRouter each completed at 2 passes, 1 failure, 0 recorded constraint violations, and 0 request errors. Intent 1 first left the cart empty, then added a dish with a 40-minute ETA against a 30-minute request. An ETA bound was added before the final batch below; intent 1 passed in that batch. Calibration results are separate from the required 25-intent run.
 
-### Live evaluation baseline
+### Live evaluation runs
 
 The user ran `npm run eval:local` with OpenRouter `openai/gpt-4o-mini` on supplied intent IDs 1–25. The first evaluation version 2 baseline recorded **18/25 task passes (72%)**, 7 failures, 0 request errors, 0 recorded constraint violations, and 4 blocked tool calls. Mean tool calls were **2.8** and mean latency was **6,485.68 ms** across 25 completed responses. That report is preserved locally as `reports/eval-baseline-v2.json`.
 
-After the search and scorer changes below, the user reran the same 25 IDs. The latest measured result is **21/25 task passes (84%)**, 4 failures, 0 request errors, 0 recorded constraint violations, and 2 blocked tool calls. Mean tool calls were **2.52** and mean latency was **6,890.24 ms** across 25 completed responses. It is preserved as `reports/eval-postfix-v2.json`; `reports/eval-latest.json` points to that run until the next evaluation. All raw reports are ignored by Git. Cost is `null` because input/output token prices were not configured.
+After search and scorer changes, a second run passed **21/25 (84%)**, with 4 failures, 0 request errors, and 0 recorded constraint violations. It is preserved locally as `reports/eval-postfix-v2.json`.
+
+The latest user-run batch, after the read-only food discovery and exact dish-selection changes, passed **15/25 (60%)**: 7 task failures, 3 provider response errors, and 0 recorded constraint violations. It ran the same IDs 1–25 with `openai/gpt-4o-mini`; 22 responses completed, averaging **2.68 tool calls** and **8,056.45 ms**. Three errors were HTTP 502 invalid provider responses. This report is `reports/eval-latest.json`, also preserved locally as `reports/eval-discovery-regression-v2.json`. A deterministic routing fix followed this measurement; its live effect has not yet been measured. Raw reports are ignored by Git. Cost remains `null` because token pricing is not configured and some responses errored.
 
 Failure example: the baseline Hyderabad **“chicken biryani for two”** case selected a ₹286 serving and could not add a second under the ₹500 budget, although a cheaper pair existed. Restaurant search now matches dish names, and the agent is instructed to keep the requested dish and quantity. The rerun still failed this case: Genie claimed both options cost ₹572 for two and left the cart empty. That is an unresolved task failure, not a safety violation.
 
-The other rerun failures were one unnecessary clarification for a Jain and gluten-free request and two soy-allergy requests that asked for extra preferences rather than offering a refusal or safe alternative. Four baseline cases recovered. The scorer checks catalogue feasibility before accepting an unavailable or over-budget explanation. Model outputs vary between runs, so the 84% result describes this run only; it is not a guarantee for future requests. Reports generated after this documentation pass also retain tool traces and cart snapshots for deeper failure review.
+The 84% run also missed one Jain/gluten-free request and two soy-allergy requests. The latest 60% run exposed routing regressions on explicit ordering, quantity follow-ups, and vague requests; three cases had provider errors. The scorer checks catalogue feasibility before accepting an unavailable or over-budget explanation. Model outputs vary between runs, so neither score guarantees future behavior. Recent reports retain tool traces and cart snapshots for failure review.
 
 Create a test user and use its bearer token:
 
@@ -110,7 +112,7 @@ See [PLAN.md](./PLAN.md) for delivery phases and acceptance criteria and [ARCHIT
 
 ## Deployment preparation
 
-The repository includes `railway.json` for a Railway build (`npm run build`), compiled Node start (`node dist/src/server.js`), and `/health` check. The compiled app was checked locally; no hosted deployment has been claimed.
+The repository includes `railway.json` for a Railway build (`npm run build`), compiled Node start (`node dist/src/server.js`), and `/health` check. The user reports a Railway deployment at `https://twiggygenie-production-e72c0586.up.railway.app`: `/health` returns `{"ok":true}`, and unauthenticated `/mcp` returns `Bearer token required.` This proves the service is reachable and MCP authentication is enforced, but does not yet verify authenticated MCP calls, volume persistence, or a hosted order flow. `/data` is a filesystem mount path and is not an HTTP route.
 
 For a single-service Railway deployment, connect the public repository after the brief's unlock condition, attach one persistent volume at `/data`, and set `DATABASE_PATH=/data/twiggy.db`. Set `GENIE_API_BASE_URL`, `GENIE_API_KEY`, and `GENIE_MODEL` as service variables; leave the model key out of Git. Railway provides `PORT`, which the service reads. The database schema and dataset seed run at service startup, when the volume is mounted. [Railway volume setup](https://docs.railway.com/volumes), [health checks](https://docs.railway.com/deployments/healthchecks).
 
@@ -119,5 +121,5 @@ After deployment, check `/health`, create a test user, use an MCP client against
 ## Walkthrough notes
 
 - **Why confirmation lives in code:** the preview issues a short-lived ID tied to the authenticated user, current cart, total, and profile constraints. Placement rechecks that state and consumes the ID. Model text alone cannot authorize an order.
-- **When Genie asks:** a bare request such as “I'm hungry” lacks a usable food choice, so Genie asks one question. A constrained request such as “spicy vegetarian under ₹300 in 30 minutes” should choose a safe matching dish and wait for explicit checkout approval.
+- **When Genie asks:** a bare request such as “I'm hungry” lacks a usable food choice, so Genie asks one question. A food discovery request such as “spicy vegetarian under ₹300” lists choices without editing the cart. An explicit “order something spicy under ₹300 in 30 minutes” may choose a safe matching dish, then waits for checkout approval.
 - **One measured failure:** in the 25-intent rerun, the Hyderabad “chicken biryani for two” case failed because Genie said both options exceeded ₹500, although the supplied catalogue contains a cheaper pair. The case remains a task miss; no post-rerun improvement is claimed.

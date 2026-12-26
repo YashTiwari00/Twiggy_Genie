@@ -102,6 +102,27 @@ try {
   assert.match(ambiguous.reply, /what kind of food/i);
   assert.equal(ambiguous.tool_calls, 0);
   assert.equal(providerRequests.length, 0);
+  const vague = await chat(tokenA, 'something nice');
+  assert.match(vague.reply, /what kind of food/i);
+  assert.equal(providerRequests.length, 0);
+  const emptyQuantity = await chat(tokenA, 'make it two');
+  assert.match(emptyQuantity.reply, /which dish/i);
+  assert.equal(providerRequests.length, 0);
+
+  const explicitToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  script(tool('add_to_cart', { dish_id: safe.id }), say('Added one matching dish.'));
+  const explicitOrder = await chat(explicitToken,
+    'order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian');
+  assert.equal(explicitOrder.tool_trace[0].tool, 'add_to_cart');
+  assert.equal(explicitOrder.tool_trace[0].ok, true);
+  assert.equal((await call('GET', '/api/cart', explicitToken)).body.items[0].id, safe.id);
+  script(say('I cannot find that restaurant.'));
+  const namedOrder = await chat(tokenA, 'order from Spice House 7, whatever they recommend');
+  assert.match(namedOrder.reply, /cannot find/i);
+  script(say('I need to check the exact dish.'));
+  await chat(tokenA, 'chicken biryani for two');
+  assert.ok(providerRequests.at(-1)?.tools.some((entry: { function: { name: string } }) =>
+    entry.function.name === 'add_to_cart'));
 
   script(
     tool('search_restaurants', { veg: true, max_price: 300, max_eta: 30 }),

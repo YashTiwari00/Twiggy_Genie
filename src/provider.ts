@@ -78,6 +78,10 @@ export async function callProvider(
     throw new Error(`Genie provider returned HTTP ${response.status}.`);
   }
   const parsed = responseSchema.safeParse(await response.json().catch(() => null));
-  if (!parsed.success) throw new Error('Genie provider returned an invalid response.');
+  if (!parsed.success) {
+    console.warn('Genie provider response schema mismatch:', parsed.error.issues.map((issue) =>
+      `${issue.path.join('.') || '<root>'}: ${issue.code}`).join(', '));
+    throw new Error('Genie provider returned an invalid response.');
+  }
   return parsed.data;
 }

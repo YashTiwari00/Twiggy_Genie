@@ -229,7 +229,8 @@ function requestedEta(message: string) {
 function cartEditRequested(message: string) {
   const text = message.trim();
   const action = '(?:add|put|order|buy|make|change|set|increase|decrease|remove|delete|swap|replace)';
-  return new RegExp(`^(?:(?:please|can you|could you|would you|i want to|i would like to|i'd like to|i need you to)\\s+)?${action}\\b`, 'i').test(text);
+  return new RegExp(`^(?:(?:please|can you|could you|would you|i want to|i would like to|i'd like to|i need you to)\\s+)?${action}\\b`, 'i').test(text) ||
+    (!/^(?:find|show|list|suggest|recommend)\b/i.test(text) && /\bfor (?:two|three|\d+)\b/i.test(text));
 }
 
 function allowedTurnTools(message: string, tools: ReturnType<typeof createUserTools>) {
@@ -265,7 +266,7 @@ function foodList(message: string, user: AuthenticatedProfile, dishes: MenuChoic
   const spicy = /\bspicy\b/i.test(message);
   const mild = /\bmild\b/i.test(message);
   const vegetarian = /\b(?:veg|vegetarian)\b/i.test(message);
-  const ignored = new Set(['find', 'show', 'list', 'suggest', 'recommend', 'give', 'what', 'should', 'order', 'can', 'have', 'me', 'some', 'any', 'the', 'a', 'an', 'for', 'in', 'under', 'below', 'within', 'up', 'to', 'food', 'dish', 'dishes', 'meal', 'dinner', 'lunch', 'breakfast', 'spicy', 'mild', 'veg', 'vegetarian', 'without', 'no', 'peanuts', 'allergens', 'minute', 'minutes', 'arrive', 'delivery']);
+  const ignored = new Set(['find', 'show', 'list', 'suggest', 'recommend', 'give', 'what', 'should', 'order', 'can', 'have', 'me', 'some', 'any', 'the', 'a', 'an', 'for', 'in', 'under', 'below', 'within', 'up', 'to', 'food', 'dish', 'dishes', 'meal', 'dinner', 'lunch', 'breakfast', 'spicy', 'mild', 'light', 'nice', 'veg', 'vegetarian', 'jain', 'gluten', 'free', 'dairy', 'soy', 'allergy', 'allergic', 'without', 'no', 'peanuts', 'allergens', 'minute', 'minutes', 'arrive', 'delivery']);
   const keywords = (message.toLowerCase().match(/[a-z]{3,}/g) ?? []).filter((word) => !ignored.has(word));
   const matches = dishes.filter((dish) =>
     dish.price <= budget &&
@@ -428,9 +429,19 @@ export async function runChatTurn(
     writeConfirmationState(user.id, sessionId, state);
   }
 
-  if (/^(?:i'?m hungry|hungry|order food|something to eat|food)[.!? ]*$/i.test(userText.trim())) {
+  if (/^(?:i'?m hungry|hungry|order food|something to eat|something nice|food)[.!? ]*$/i.test(userText.trim())) {
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
     return finishTurn(user.id, sessionId, 'What kind of food would you like?', [], startedAt);
+  }
+
+  if (/^make it (?:two|three|\d+)[.!? ]*$/i.test(userText.trim())) {
+    const current = executeUserTool(createUserTools(user), 'view_cart', {}) as { items: unknown[] };
+    if (!current.items.length) {
+      saveMessage(user.id, sessionId, { role: 'user', content: userText });
+      return finishTurn(user.id, sessionId, 'Which dish would you like that quantity of?', [{
+        tool: 'view_cart', arguments: {}, summary: toolSummary('view_cart', current), ok: true,
+      }], startedAt);
+    }
   }
 
   ensureProviderConfigured();
@@ -476,7 +487,8 @@ export async function runChatTurn(
     const chosen = selection.length === 1 ? selection[0] :
       oldExact.length === 1 ? oldExact[0] : null;
     const genericRequest = /^(?:one|some|a|an|something|this|that|it|another|any)\b.*\b(?:dish|food|meal)\b/i.test(requestedDish);
-    if (!chosen && (offers || !genericRequest)) {
+    const orderWithoutOffer = /^\s*(?:please\s+)?order\b/i.test(userText) && !offers;
+    if (!chosen && !orderWithoutOffer && (offers || !genericRequest)) {
       saveMessage(user.id, sessionId, { role: 'user', content: userText });
       const answer = selection.length > 1 || oldExact.length > 1
         ? 'More than one dish matches that name. Please include the restaurant from the list.'
