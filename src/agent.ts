@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { db } from './db.js';
 import { executeUserTool, createUserTools } from './userTools.js';
-import type { AuthenticatedProfile } from './domain.js';
-import { callProvider, ensureProviderConfigured, type ProviderMessage } from './provider.js';
+import { getSafeDish, requestedAllergens, requestsVegetarian, type AuthenticatedProfile } from './domain.js';
+import { callProvider, ensureProviderConfigured, ProviderError, type ProviderMessage } from './provider.js';
 
 type ConfirmationState = {
   pending_confirmation_id: string | null;
@@ -121,10 +121,14 @@ function loadConversation(userId: string, sessionId: string): ProviderMessage[] 
 }
 
 type CatalogueReference = { id: string; name: string; restaurant_id?: string };
-type OfferedDish = CatalogueReference & { restaurant_id: string; restaurant_name: string; price: number };
+type OfferedDish = CatalogueReference & {
+  dish_id: string; position: number; restaurant_id: string; restaurant_name: string;
+  price: number; eta_minutes?: number;
+};
 
 function recentOffers(userId: string, sessionId: string): {
   dishes: OfferedDish[]; budget: number | null; eta: number | null;
+  request: string | null; distinct_restaurants: boolean; offer_set_id: string | null;
 } | null {
   const record = db.prepare(
     `SELECT content FROM chat_messages
@@ -136,36 +140,63 @@ function recentOffers(userId: string, sessionId: string): {
   try {
     const parsed = JSON.parse(record.content) as {
       offered_dishes?: OfferedDish[]; budget?: number | null; eta?: number | null;
+      request?: string; distinct_restaurants?: boolean;
+      offer_set_id?: string;
     };
     if (!Array.isArray(parsed.offered_dishes)) return null;
     return {
       dishes: parsed.offered_dishes.filter((dish) =>
         typeof dish.id === 'string' && typeof dish.name === 'string' &&
         typeof dish.restaurant_id === 'string' && typeof dish.restaurant_name === 'string' &&
-        typeof dish.price === 'number'),
+        typeof dish.price === 'number').map((dish, index) => ({
+          ...dish, dish_id: dish.id, position: index + 1,
+        })),
       budget: typeof parsed.budget === 'number' ? parsed.budget : null,
       eta: typeof parsed.eta === 'number' ? parsed.eta : null,
+      request: typeof parsed.request === 'string' ? parsed.request : null,
+      distinct_restaurants: parsed.distinct_restaurants === true,
+      offer_set_id: typeof parsed.offer_set_id === 'string' ? parsed.offer_set_id : null,
     };
   } catch {
     return null;
   }
 }
 
-function saveOffers(userId: string, sessionId: string, dishes: OfferedDish[], budget: number | null, eta: number | null) {
+function saveOffers(
+  userId: string, sessionId: string, dishes: Array<Omit<OfferedDish, 'dish_id' | 'position'>>, budget: number | null,
+  eta: number | null, request: string, distinctRestaurants = false,
+) {
+  const offer_set_id = randomUUID();
+  const offered_dishes = dishes.map((dish, index) => ({
+    ...dish, dish_id: dish.id, position: index + 1,
+  }));
   saveMessage(userId, sessionId, {
-    role: 'tool', content: JSON.stringify({ offered_dishes: dishes, budget, eta }),
+    role: 'tool', content: JSON.stringify({
+      offered_dishes, offer_set_id, budget, eta, request,
+      distinct_restaurants: distinctRestaurants,
+    }),
   });
+  return { offer_set_id, dishes: offered_dishes };
 }
 
 function normalizeChoice(text: string) {
   return text.toLowerCase().normalize('NFKC').replace(/\bfrom\b/g, ' ')
+    .replace(/\bpanner\b/g, 'paneer')
     .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 }
 
 function selectedOffer(request: string, offers: OfferedDish[]) {
   const normalized = normalizeChoice(request);
-  const numbered = normalized.match(/^#?(\d+)$/);
-  if (numbered) return offers[Number(numbered[1]) - 1] ? [offers[Number(numbered[1]) - 1]] : [];
+  const numberWords: Record<string, number> = {
+    first: 1, second: 2, third: 3, fourth: 4, fifth: 5,
+    sixth: 6, seventh: 7, eighth: 8,
+    one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8,
+  };
+  const numbered = normalized.match(/^(?:the )?(?:(?:option|number) )?(\d+|first|second|third|fourth|fifth|sixth|seventh|eighth|one|two|three|four|five|six|seven|eight)(?: (?:one|option|dish|item))?$/);
+  if (numbered) {
+    const position = numberWords[numbered[1]] ?? Number(numbered[1]);
+    return offers.filter((dish) => dish.position === position);
+  }
   const withRestaurant = offers.filter((dish) =>
     normalizeChoice(`${dish.name} ${dish.restaurant_name}`) === normalized);
   if (withRestaurant.length) return withRestaurant;
@@ -217,13 +248,29 @@ function explicitSecondConfirmation(message: string) {
 }
 
 function requestedBudget(message: string) {
-  const match = message.match(/\b(?:under|below|within|up to|max(?:imum)?)\s*(?:₹|rs\.?\s*)?(\d+(?:\.\d{1,2})?)\b/i);
+  const match = message.match(/\b(?:under|below|within|up to|max(?:imum)?)\s*(?:₹|rs\.?\s*)?(\d+(?:\.\d{1,2})?)\b(?!\s*(?:minutes?|mins?)\b)/i);
   return match ? Number(match[1]) : null;
 }
 
 function requestedEta(message: string) {
-  const match = message.match(/\b(?:arriv(?:e|es)|deliver(?:ed|y)?|within|in)\s+(?:in\s+)?(\d+)\s*(?:minutes?|mins?)\b/i);
+  const match = message.match(/\b(?:arriv(?:e|es)|deliver(?:ed|y)?|within|in|under|less than)\s+(?:in\s+)?(\d+)\s*(?:minutes?|mins?)\b/i);
   return match ? Number(match[1]) : null;
+}
+
+function quantityValue(value: string) {
+  return value.toLowerCase() === 'one' ? 1 : value.toLowerCase() === 'two' ? 2 :
+    value.toLowerCase() === 'three' ? 3 : Number(value);
+}
+
+function requestedQuantity(message: string) {
+  const match = message.match(/\b(?:add|put|order)\s+(\d+|one|two|three)\b|\bfor\s+(\d+|one|two|three)\b|\bmake it\s+(\d+|one|two|three)\b/i);
+  return match ? quantityValue(match[1] ?? match[2] ?? match[3]) : null;
+}
+
+function withoutQuantity(text: string) {
+  return text.replace(/^(?:\d+|one|two|three)\s+/i, '')
+    .replace(/\s+for\s+(?:\d+|one|two|three)$/i, '')
+    .replace(/\s+and\s+make it\s+(?:\d+|one|two|three)$/i, '').trim();
 }
 
 function cartEditRequested(message: string) {
@@ -249,7 +296,19 @@ function allowedTurnTools(message: string, tools: ReturnType<typeof createUserTo
 
 function isFoodDiscovery(message: string) {
   return !cartEditRequested(message) &&
-    !/\b(?:preview|review|checkout|check out|cart|menu|restaurants?|track|status|cancel)\b/i.test(message);
+    !/\b(?:preview|review|checkout|check out|cart|menu|track|status|cancel)\b/i.test(message);
+}
+
+type DiscoveryRefinement = 'more' | 'different' | 'cheaper' | 'less_spicy' | 'more_spicy';
+
+function discoveryRefinement(message: string): DiscoveryRefinement | null {
+  const text = message.trim().toLowerCase().replace(/[.!?]+$/, '');
+  if (/\bcheaper\s+(?:options|choices|dishes|food)?$/.test(text)) return 'cheaper';
+  if (/\bless\s+spicy(?:\s+(?:options|choices|food))?$/.test(text)) return 'less_spicy';
+  if (/\bmore\s+spicy(?:\s+(?:options|choices|food))?$/.test(text)) return 'more_spicy';
+  if (/\bdifferent\s+(?:restaurants?|places)$/.test(text)) return 'different';
+  if (/^(?:now\s+)?(?:but\s+)?(?:(?:show|give|find)\s+me\s+)?(?:some\s+)?(?:(?:more|other|another|different)(?:\s+(?:options|choices|dishes|food))?|something else|what else)$/.test(text)) return 'more';
+  return null;
 }
 
 type MenuChoice = {
@@ -257,31 +316,88 @@ type MenuChoice = {
   name: string;
   restaurant_id: string;
   price: number;
+  eta_minutes: number;
   spice_level: number;
   veg_type: string;
+  jain_friendly: number;
+  allergens: string[];
+  restaurant_name?: string;
+  restaurant_cuisine?: string;
 };
 
-function foodList(message: string, user: AuthenticatedProfile, dishes: MenuChoice[], restaurants: Map<string, string>) {
-  const budget = Math.min(user.budget, requestedBudget(message) ?? Number.POSITIVE_INFINITY);
-  const spicy = /\bspicy\b/i.test(message);
-  const mild = /\bmild\b/i.test(message);
-  const vegetarian = /\b(?:veg|vegetarian)\b/i.test(message);
-  const ignored = new Set(['find', 'show', 'list', 'suggest', 'recommend', 'give', 'what', 'should', 'order', 'can', 'have', 'me', 'some', 'any', 'the', 'a', 'an', 'for', 'in', 'under', 'below', 'within', 'up', 'to', 'food', 'dish', 'dishes', 'meal', 'dinner', 'lunch', 'breakfast', 'spicy', 'mild', 'light', 'nice', 'veg', 'vegetarian', 'jain', 'gluten', 'free', 'dairy', 'soy', 'allergy', 'allergic', 'without', 'no', 'peanuts', 'allergens', 'minute', 'minutes', 'arrive', 'delivery']);
-  const keywords = (message.toLowerCase().match(/[a-z]{3,}/g) ?? []).filter((word) => !ignored.has(word));
-  const matches = dishes.filter((dish) =>
-    dish.price <= budget &&
-    (!spicy || dish.spice_level >= 2) &&
-    (!mild || dish.spice_level <= 1) &&
-    (!vegetarian || dish.veg_type === 'veg') &&
-    (keywords.length === 0 || keywords.some((word) => dish.name.toLowerCase().includes(word))));
-  const unique = [...new Map(matches.map((dish) => [dish.id, dish])).values()].slice(0, 8);
-  const offered = unique.map((dish) => ({
+type RestaurantChoice = { name: string; cuisine: string; rating?: number; eta_minutes?: number };
+
+function requestDishError(message: string, dish: MenuChoice) {
+  const nonVegetarian = /\bnon[ -]?veg(?:etarian)?\b/i.test(message);
+  if (!nonVegetarian && /\b(?:veg|vegetarian)\b/i.test(message) && dish.veg_type !== 'veg') {
+    return 'This dish is not vegetarian.';
+  }
+  if (/\bjain\b/i.test(message) && !dish.jain_friendly) return 'This dish is not Jain-friendly.';
+  if (/\bspicy\b/i.test(message) && dish.spice_level < 2) return 'This dish is not marked spicy.';
+  if (/\bmild\b/i.test(message) && dish.spice_level > 1) return 'This dish is not marked mild.';
+  for (const allergen of requestedAllergens(message)) {
+    if (dish.allergens.includes(allergen)) return `This dish contains ${allergen}, which you asked to avoid.`;
+  }
+  return null;
+}
+
+function withinCartLimits(message: string, user: AuthenticatedProfile, dishes: MenuChoice[]) {
+  const cart = executeUserTool(createUserTools(user), 'view_cart', {}) as {
+    total: number; eta_minutes: number; budget_limit: number;
+  };
+  const budget = Math.min(user.budget, cart.budget_limit, requestedBudget(message) ?? Number.POSITIVE_INFINITY);
+  const eta = requestedEta(message);
+  return dishes.filter((dish) =>
+    cart.total + dish.price <= budget &&
+    (eta === null || Math.max(cart.eta_minutes, dish.eta_minutes) <= eta));
+}
+
+function foodList(
+  message: string,
+  user: AuthenticatedProfile,
+  dishes: MenuChoice[],
+  restaurants: Map<string, RestaurantChoice>,
+  distinctRestaurants = false,
+  previousRestaurantIds: Set<string> = new Set(),
+  previousDishIds: Set<string> = new Set(),
+  maxPriceExclusive?: number,
+  sortByPrice = false,
+) {
+  let searchText = message.toLowerCase();
+  const restaurantNames = new Set([
+    ...[...restaurants.values()].map((restaurant) => restaurant.name),
+    ...dishes.map((dish) => dish.restaurant_name).filter((name): name is string => Boolean(name)),
+  ]);
+  for (const name of restaurantNames) {
+    searchText = searchText.replaceAll(name.toLowerCase(), ' ');
+  }
+  const ignored = new Set(['find', 'show', 'list', 'suggest', 'recommend', 'give', 'get', 'what', 'should', 'order', 'can', 'could', 'would', 'want', 'need', 'looking', 'like', 'please', 'you', 'that', 'which', 'are', 'is', 'available', 'open', 'with', 'from', 'near', 'nearby', 'around', 'at', 'my', 'about', 'have', 'me', 'some', 'any', 'the', 'a', 'an', 'for', 'in', 'under', 'below', 'within', 'up', 'to', 'less', 'than', 'food', 'dish', 'dishes', 'meal', 'dinner', 'lunch', 'breakfast', 'spicy', 'mild', 'light', 'nice', 'veg', 'vegetarian', 'jain', 'gluten', 'free', 'dairy', 'milk', 'soy', 'soya', 'egg', 'eggs', 'shellfish', 'prawn', 'prawns', 'shrimp', 'nut', 'nuts', 'tree', 'allergy', 'allergic', 'without', 'no', 'avoid', 'peanut', 'peanuts', 'allergens', 'min', 'mins', 'minute', 'minutes', 'arrive', 'arrives', 'delivered', 'delivery', 'bengaluru', 'mumbai', 'delhi', 'hyderabad', 'chennai', 'pune', 'now', 'but', 'different', 'multiple', 'various', 'variety', 'restaurant', 'restaurants', 'place', 'places', 'more', 'other', 'another', 'options', 'choices', 'something', 'else']);
+  const keywords = (searchText.match(/[a-z]{3,}/g) ?? []).filter((word) => !ignored.has(word));
+  const matches = withinCartLimits(message, user, dishes).filter((dish) =>
+    requestDishError(message, dish) === null &&
+    keywords.every((word) => dish.name.toLowerCase().includes(word) ||
+      (restaurants.get(dish.restaurant_id)?.cuisine ?? dish.restaurant_cuisine ?? '').toLowerCase().includes(word)));
+  const unique = [...new Map(matches.map((dish) => [dish.id, dish])).values()]
+    .filter((dish) => !previousDishIds.has(dish.id) &&
+      (maxPriceExclusive === undefined || dish.price < maxPriceExclusive));
+  if (sortByPrice) unique.sort((a, b) => a.price - b.price || a.name.localeCompare(b.name));
+  const firstByRestaurant = new Map<string, MenuChoice>();
+  for (const dish of unique) {
+    if (!firstByRestaurant.has(dish.restaurant_id)) firstByRestaurant.set(dish.restaurant_id, dish);
+  }
+  const choices = distinctRestaurants
+    ? [...firstByRestaurant.values()]
+      .sort((a, b) => Number(previousRestaurantIds.has(a.restaurant_id)) - Number(previousRestaurantIds.has(b.restaurant_id)))
+      .slice(0, 8)
+    : unique.slice(0, 8);
+  const offered = choices.map((dish) => ({
     id: dish.id, name: dish.name, restaurant_id: dish.restaurant_id,
-    restaurant_name: restaurants.get(dish.restaurant_id) ?? 'Restaurant', price: dish.price,
+    restaurant_name: restaurants.get(dish.restaurant_id)?.name ?? dish.restaurant_name ?? 'Restaurant', price: dish.price,
+    eta_minutes: dish.eta_minutes,
   }));
   if (!offered.length) return { reply: 'I could not find a matching dish in the menus I checked. Try another dish or adjust your filters.', offered };
   return { reply: `Here are matching dishes from the menus I checked:\n${offered.map((dish, index) =>
-    `${index + 1}. ${dish.name} — ${dish.restaurant_name} — ₹${dish.price}`).join('\n')}\nTell me which dish to add to your cart.`, offered };
+    `${index + 1}. ${dish.name} — ${dish.restaurant_name} — ₹${dish.price} — about ${dish.eta_minutes} min`).join('\n')}\nTell me which dish to add to your cart.`, offered };
 }
 
 function toolSummary(name: string, result: unknown) {
@@ -318,6 +434,16 @@ type TraceEntry = {
   ok: boolean;
 };
 
+type ChatCatalogue = {
+  kind: 'restaurants' | 'dishes' | 'menu';
+  restaurants: Array<{ id: string } & RestaurantChoice>;
+  dishes: OfferedDish[];
+  budget: number | null;
+  eta: number | null;
+  request_text: string;
+  offer_set_id?: string;
+};
+
 function finishTurn(
   userId: string,
   sessionId: string,
@@ -327,6 +453,7 @@ function finishTurn(
   promptTokens = 0,
   completionTokens = 0,
   orderId?: string,
+  catalogue?: ChatCatalogue,
 ) {
   saveMessage(userId, sessionId, { role: 'assistant', content: answer });
   db.prepare(
@@ -355,6 +482,7 @@ function finishTurn(
     usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens },
     cost_usd: costUsd,
     ...(orderId ? { order_id: orderId } : {}),
+    ...(catalogue ? { catalogue } : {}),
   };
 }
 
@@ -371,6 +499,64 @@ function previewSummary(preview: {
   return `Cart preview: ${items}. Total ₹${preview.total}; ETA about ${preview.eta_minutes} minutes. ${approval}`;
 }
 
+function catalogueDiscovery(
+  user: AuthenticatedProfile, sessionId: string, userText: string, startedAt: number,
+  providerError?: ProviderError,
+) {
+  const tools = createUserTools(user);
+  const budget = requestedBudget(userText);
+  const eta = requestedEta(userText);
+  const excluded_allergens = requestedAllergens(userText);
+  const cart = executeUserTool(tools, 'view_cart', {}) as { total: number };
+  const searchArgs = {
+    ...(budget !== null ? { max_price: Math.max(0.01, budget - cart.total) } : {}),
+    ...(eta !== null ? { max_eta: eta } : {}),
+    excluded_allergens,
+    ...(/\b(?:veg|vegetarian)\b/i.test(userText) && !/\bnon[ -]?veg/i.test(userText) ? { veg: true } : {}),
+  };
+  const found = executeUserTool(tools, 'search_restaurants', searchArgs) as {
+    restaurants: Array<{ id: string } & RestaurantChoice>;
+  };
+  const trace: TraceEntry[] = [{
+    tool: 'search_restaurants', arguments: searchArgs,
+    summary: toolSummary('search_restaurants', found), ok: true,
+  }];
+  const restaurants = new Map<string, RestaurantChoice>();
+  const dishes: MenuChoice[] = [];
+  for (const restaurant of found.restaurants) {
+    restaurants.set(restaurant.id, restaurant);
+    try {
+      const menu = executeUserTool(tools, 'get_menu', {
+        restaurant_id: restaurant.id, excluded_allergens, veg_only: requestsVegetarian(userText),
+      }) as { dishes: MenuChoice[] };
+      dishes.push(...menu.dishes);
+      trace.push({ tool: 'get_menu', arguments: { restaurant_id: restaurant.id },
+        summary: toolSummary('get_menu', menu), ok: true });
+    } catch (error) {
+      trace.push({ tool: 'get_menu', arguments: { restaurant_id: restaurant.id },
+        summary: error instanceof Error ? error.message : 'Menu unavailable.', ok: false });
+    }
+  }
+  const list = foodList(userText, user, dishes, restaurants);
+  const saved = saveOffers(user.id, sessionId, list.offered, budget, eta, userText);
+  const noKey = !process.env.GENIE_API_KEY || !process.env.GENIE_MODEL;
+  const retry = providerError?.retryAfterSeconds
+    ? ` Try live Genie again after ${providerError.retryAfterSeconds} seconds.` : '';
+  const answer = providerError
+    ? `Live Genie is unavailable. These are catalogue matches from the menus checked.${retry}\n${list.reply}`
+    : noKey ? `Live Genie needs a model key. These are catalogue matches.\n${list.reply}` : list.reply;
+  return {
+    ...finishTurn(user.id, sessionId, answer, trace, startedAt, 0, 0, undefined, {
+    kind: 'dishes', restaurants: [], dishes: saved.dishes, budget, eta,
+    request_text: userText, offer_set_id: saved.offer_set_id,
+    }),
+    ...(providerError || noKey ? {
+      fallback: { reason: providerError?.kind ?? 'unconfigured',
+        retry_after_seconds: providerError?.retryAfterSeconds ?? null },
+    } : {}),
+  };
+}
+
 export async function runChatTurn(
   user: AuthenticatedProfile,
   sessionId: string,
@@ -382,21 +568,28 @@ export async function runChatTurn(
   const priorMessages = loadConversation(user.id, sessionId);
   const catalogue = recentCatalogue(user.id, sessionId);
   const offers = recentOffers(user.id, sessionId);
+  let turnExclusions: string[];
+  try { turnExclusions = requestedAllergens(userText); }
+  catch (error) {
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    return finishTurn(user.id, sessionId,
+      error instanceof Error ? error.message : 'Please clarify the allergen restriction.', [], startedAt);
+  }
+  const mutationExclusions = requestedAllergens(`${offers?.request ?? ''}. ${userText}`);
+  const mutationVegOnly = requestsVegetarian(`${offers?.request ?? ''}. ${userText}`);
 
   if (pendingAtTurnStart && explicitConfirmation(userText)) {
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
     const args: Record<string, unknown> = { confirmation_id: pendingAtTurnStart };
     if ((state.pending_total ?? 0) > 2000 && state.approval_stage === 0) {
       try {
-        executeUserTool(createUserTools(user), 'place_order', args);
-        throw new Error('Expected a second confirmation requirement.');
+        const approval = executeUserTool(createUserTools(user), 'place_order', args) as { status: string };
+        if (approval.status !== 'APPROVAL_REQUIRED') throw new Error('Expected first approval only.');
       } catch (error) {
-        if (!(error instanceof Error) || !error.message.includes('second explicit confirmation')) {
-          writeConfirmationState(user.id, sessionId, {
-            pending_confirmation_id: null, pending_total: null, approval_stage: 0,
-          });
-          return finishTurn(user.id, sessionId, 'That preview is no longer valid. Please preview your cart again.', [], startedAt);
-        }
+        writeConfirmationState(user.id, sessionId, {
+          pending_confirmation_id: null, pending_total: null, approval_stage: 0,
+        });
+        return finishTurn(user.id, sessionId, 'That preview is no longer valid. Please preview your cart again.', [], startedAt);
       }
       state = { ...state, approval_stage: 1 };
       writeConfirmationState(user.id, sessionId, state);
@@ -408,7 +601,8 @@ export async function runChatTurn(
     try {
       const order = executeUserTool(createUserTools(user), 'place_order', {
         ...args, extra_confirmed: (state.pending_total ?? 0) > 2000,
-      }) as { order_id: string; total: number; status: string };
+      }) as { order_id?: string; total: number; status: string };
+      if (order.status !== 'PLACED' || !order.order_id) throw new Error('Order was not placed.');
       writeConfirmationState(user.id, sessionId, {
         pending_confirmation_id: null, pending_total: null, approval_stage: 0,
       });
@@ -429,6 +623,11 @@ export async function runChatTurn(
     writeConfirmationState(user.id, sessionId, state);
   }
 
+  if (isFoodDiscovery(userText) && /\bjain\b/i.test(userText) && turnExclusions.length) {
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    return catalogueDiscovery(user, sessionId, userText, startedAt);
+  }
+
   if (/^(?:i'?m hungry|hungry|order food|something to eat|something nice|food)[.!? ]*$/i.test(userText.trim())) {
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
     return finishTurn(user.id, sessionId, 'What kind of food would you like?', [], startedAt);
@@ -444,30 +643,133 @@ export async function runChatTurn(
     }
   }
 
-  ensureProviderConfigured();
+  // Browsing nearby restaurants is a catalogue request, not a dish-name search.
+  // Use the authenticated city-scoped tool directly so "near me" never becomes
+  // a literal restaurant/dish query sent by a provider.
+  if (/\b(?:restaurants?|places)\s+near\s+me\b|\bnearby\s+restaurants?\b/i.test(userText)) {
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    const result = executeUserTool(createUserTools(user), 'search_restaurants', {
+      excluded_allergens: turnExclusions, veg: requestsVegetarian(userText),
+    }) as {
+      restaurants: Array<{ id: string } & RestaurantChoice>;
+    };
+    saveMessage(user.id, sessionId, { role: 'tool', content: JSON.stringify(result) });
+    saveOffers(user.id, sessionId, [], null, null, userText);
+    const restaurants = result.restaurants.slice(0, 8);
+    const answer = restaurants.length
+      ? `Here are open restaurants in ${user.city}:\n${restaurants.map((restaurant, index) =>
+        `${index + 1}. ${restaurant.name} — ${restaurant.cuisine} — from ${restaurant.eta_minutes} min`).join('\n')}\nSelect one to see its menu.`
+      : `I could not find an open restaurant in ${user.city} for your food profile.`;
+    return finishTurn(user.id, sessionId, answer, [{
+      tool: 'search_restaurants', arguments: { excluded_allergens: turnExclusions, veg: requestsVegetarian(userText) }, summary: toolSummary('search_restaurants', result), ok: true,
+    }], startedAt, 0, 0, undefined, {
+      kind: 'restaurants', restaurants, dishes: [], budget: null, eta: null, request_text: userText,
+    });
+  }
 
-  const namedRestaurants = catalogue.restaurants.filter((restaurant) =>
+  const shortRefinement = isShortDiscoveryRefinement(userText);
+  if (shortRefinement && !offers?.dishes.length) {
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    return finishTurn(user.id, sessionId, 'Would you like more restaurants or more dishes?', [], startedAt);
+  }
+  const discoveryText = shortRefinement && offers?.request ? `${offers.request} ${userText}` : userText;
+  const differentRestaurants = /\b(?:different|multiple|various)\s+(?:restaurants?|places)\b/i.test(userText) ||
+    (shortRefinement && offers?.distinct_restaurants === true);
+  if ((differentRestaurants || shortRefinement) && isFoodDiscovery(userText)) {
+    const tools = createUserTools(user);
+    const budget = requestedBudget(discoveryText);
+    const eta = requestedEta(discoveryText);
+    const excluded_allergens = requestedAllergens(discoveryText);
+    const cart = executeUserTool(tools, 'view_cart', {}) as { total: number };
+    const searchArgs = {
+      ...(budget !== null ? { max_price: Math.max(0.01, budget - cart.total) } : {}),
+      ...(eta !== null ? { max_eta: eta } : {}),
+      excluded_allergens,
+      ...(/\b(?:veg|vegetarian)\b/i.test(discoveryText) ? { veg: true } : {}),
+    };
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    const found = executeUserTool(tools, 'search_restaurants', searchArgs) as {
+      restaurants: Array<{ id: string } & RestaurantChoice>;
+    };
+    saveMessage(user.id, sessionId, { role: 'tool', content: JSON.stringify(found) });
+    const trace: TraceEntry[] = [{
+      tool: 'search_restaurants', arguments: searchArgs,
+      summary: toolSummary('search_restaurants', found), ok: true,
+    }];
+    const restaurants = new Map<string, RestaurantChoice>();
+    const dishes: MenuChoice[] = [];
+    for (const restaurant of found.restaurants.slice(0, 12)) {
+      restaurants.set(restaurant.id, restaurant);
+      try {
+        const menu = executeUserTool(tools, 'get_menu', {
+          restaurant_id: restaurant.id, excluded_allergens, veg_only: requestsVegetarian(discoveryText),
+        }) as { dishes: MenuChoice[] };
+        dishes.push(...menu.dishes);
+        trace.push({
+          tool: 'get_menu', arguments: { restaurant_id: restaurant.id },
+          summary: toolSummary('get_menu', menu), ok: true,
+        });
+      } catch (error) {
+        trace.push({
+          tool: 'get_menu', arguments: { restaurant_id: restaurant.id },
+          summary: error instanceof Error ? error.message : 'Menu unavailable.', ok: false,
+        });
+      }
+    }
+    const previousRestaurantIds = new Set(offers?.dishes.map((dish) => dish.restaurant_id) ?? []);
+    const previousDishIds = shortRefinement
+      ? new Set(offers?.dishes.map((dish) => dish.id) ?? []) : new Set<string>();
+    const list = foodList(discoveryText, user, dishes, restaurants,
+      differentRestaurants, previousRestaurantIds, previousDishIds);
+    const saved = saveOffers(user.id, sessionId, list.offered, budget, eta, discoveryText, differentRestaurants);
+    const answer = !differentRestaurants || list.offered.length > 1 ? list.reply : list.offered.length === 1
+      ? `Only one restaurant has a matching dish for those limits.\n${list.reply}`
+      : 'I could not find matching dishes across different restaurants for those limits. Try a higher budget or a different preference.';
+    return finishTurn(user.id, sessionId, answer, trace, startedAt, 0, 0, undefined, {
+      kind: 'dishes', restaurants: [], dishes: saved.dishes, budget, eta,
+      request_text: discoveryText, offer_set_id: saved.offer_set_id,
+    });
+  }
+
+  let namedRestaurants = catalogue.restaurants.filter((restaurant) =>
     userText.toLowerCase().includes(restaurant.name.toLowerCase()));
+  if (!namedRestaurants.length && /\bmenu\b/i.test(userText)) {
+    const available = executeUserTool(createUserTools(user), 'search_restaurants', {}) as {
+      restaurants: Array<{ id: string; name: string }>;
+    };
+    namedRestaurants = available.restaurants.filter((restaurant) =>
+      userText.toLowerCase().includes(restaurant.name.toLowerCase()));
+  }
   if (namedRestaurants.length === 1 && (/\bmenu\b/i.test(userText) || /^yes\b/i.test(userText.trim()))) {
     const restaurant = namedRestaurants[0];
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
     try {
-      const result = executeUserTool(createUserTools(user), 'get_menu', { restaurant_id: restaurant.id }) as {
+      const result = executeUserTool(createUserTools(user), 'get_menu', {
+        restaurant_id: restaurant.id, excluded_allergens: turnExclusions,
+        veg_only: requestsVegetarian(userText),
+      }) as {
         dishes: MenuChoice[];
       };
       saveMessage(user.id, sessionId, { role: 'tool', content: JSON.stringify(result) });
-      saveOffers(user.id, sessionId, result.dishes.slice(0, 8).map((dish) => ({
+      const eligible = withinCartLimits(userText, user, result.dishes)
+        .filter((dish) => requestDishError(userText, dish) === null);
+      const offered = eligible.slice(0, 8).map((dish) => ({
         id: dish.id, name: dish.name, restaurant_id: dish.restaurant_id,
-        restaurant_name: restaurant.name, price: dish.price,
-      })), requestedBudget(userText), requestedEta(userText));
-      const answer = result.dishes.length
-        ? `Menu at ${restaurant.name}:\n${result.dishes.slice(0, 8).map((dish, index) =>
-          `${index + 1}. ${dish.name} — ₹${dish.price}`).join('\n')}\nTell me which dish to add to your cart.`
-        : `No dishes at ${restaurant.name} match your diet and allergen profile.`;
+        restaurant_name: restaurant.name, price: dish.price, eta_minutes: dish.eta_minutes,
+      }));
+      const saved = saveOffers(user.id, sessionId, offered, requestedBudget(userText), requestedEta(userText), userText);
+      const answer = eligible.length
+        ? `Menu at ${restaurant.name}:\n${eligible.slice(0, 8).map((dish, index) =>
+          `${index + 1}. ${dish.name} — ₹${dish.price} — about ${dish.eta_minutes} min`).join('\n')}\nTell me which dish to add to your cart.`
+        : `No dishes at ${restaurant.name} meet your profile, cart budget, and requested delivery time.`;
       return finishTurn(user.id, sessionId, answer, [{
         tool: 'get_menu', arguments: { restaurant_id: restaurant.id },
         summary: toolSummary('get_menu', result), ok: true,
-      }], startedAt);
+      }], startedAt, 0, 0, undefined, {
+        kind: 'menu', restaurants: [{ id: restaurant.id, name: restaurant.name, cuisine: '' }],
+        dishes: saved.dishes, budget: requestedBudget(userText), eta: requestedEta(userText),
+        request_text: userText, offer_set_id: saved.offer_set_id,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Menu unavailable.';
       return finishTurn(user.id, sessionId, message, [{
@@ -480,13 +782,13 @@ export async function runChatTurn(
     /^(?:(?:please|can you|could you|would you|i want to|i would like to|i'd like to)\s+)?(?:add|put|order)\s+(.+?)(?:\s+(?:to|in)\s+(?:my\s+)?cart)?[.! ]*$/i,
   );
   if (addRequest) {
-    const requestedDish = addRequest[1].trim();
+    const requestedDish = withoutQuantity(addRequest[1].trim());
     const selection = offers ? selectedOffer(requestedDish, offers.dishes) : [];
     const oldExact = !offers ? catalogue.dishes.filter((dish) =>
       normalizeChoice(dish.name) === normalizeChoice(requestedDish)) : [];
     const chosen = selection.length === 1 ? selection[0] :
       oldExact.length === 1 ? oldExact[0] : null;
-    const genericRequest = /^(?:one|some|a|an|something|this|that|it|another|any)\b.*\b(?:dish|food|meal)\b/i.test(requestedDish);
+    const genericRequest = /\b(?:dish|food|meal)\b/i.test(addRequest[1]);
     const orderWithoutOffer = /^\s*(?:please\s+)?order\b/i.test(userText) && !offers;
     if (!chosen && !orderWithoutOffer && (offers || !genericRequest)) {
       saveMessage(user.id, sessionId, { role: 'user', content: userText });
@@ -497,12 +799,19 @@ export async function runChatTurn(
     }
     if (chosen) {
       saveMessage(user.id, sessionId, { role: 'user', content: userText });
+      const limits = [offers?.budget, requestedBudget(userText)].filter((value): value is number => value != null);
+      const times = [offers?.eta, requestedEta(userText)].filter((value): value is number => value != null);
       const args = {
-        dish_id: chosen.id, quantity: 1,
-        ...(offers?.budget != null ? { max_total: offers.budget } : {}),
-        ...(offers?.eta != null ? { max_eta: offers.eta } : {}),
+        dish_id: chosen.id, quantity: requestedQuantity(userText) ?? 1,
+        excluded_allergens: mutationExclusions,
+        veg_only: mutationVegOnly,
+        ...(limits.length ? { max_total: Math.min(...limits) } : {}),
+        ...(times.length ? { max_eta: Math.min(...times) } : {}),
       };
       try {
+        const selectedDish = getSafeDish(user, chosen.id, args.excluded_allergens);
+        const mismatch = requestDishError(userText, selectedDish);
+        if (mismatch) throw new Error(mismatch);
         const result = executeUserTool(createUserTools(user), 'add_to_cart', args) as { total: number };
         writeConfirmationState(user.id, sessionId, {
           pending_confirmation_id: null, pending_total: null, approval_stage: 0,
@@ -522,6 +831,26 @@ export async function runChatTurn(
     }
   }
 
+  if (/^(?:(?:please\s+)?(?:show|view|check|what(?:'s| is) in)\s+)?(?:my\s+)?cart[.!? ]*$/i.test(userText.trim())) {
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    const result = executeUserTool(createUserTools(user), 'view_cart', {}) as {
+      items: Array<{ name: string; quantity: number }>; total: number; eta_minutes: number;
+    };
+    const answer = result.items.length
+      ? `Your cart: ${result.items.map((item) => `${item.quantity}× ${item.name}`).join(', ')}. Total ₹${result.total}; ETA about ${result.eta_minutes} minutes.`
+      : 'Your cart is empty.';
+    return finishTurn(user.id, sessionId, answer, [{
+      tool: 'view_cart', arguments: {}, summary: toolSummary('view_cart', result), ok: true,
+    }], startedAt);
+  }
+
+  if (isFoodDiscovery(userText) && (!process.env.GENIE_API_KEY || !process.env.GENIE_MODEL)) {
+    saveMessage(user.id, sessionId, { role: 'user', content: userText });
+    return catalogueDiscovery(user, sessionId, userText, startedAt);
+  }
+
+  ensureProviderConfigured();
+
   const messages: ProviderMessage[] = [
     ...priorMessages,
     { role: 'user', content: userText },
@@ -530,7 +859,8 @@ export async function runChatTurn(
   const availableTools = allowedTurnTools(userText, tools);
   const discovery = isFoodDiscovery(userText);
   const menuChoices: MenuChoice[] = [];
-  const foundRestaurants = new Map<string, string>();
+  const foundRestaurants = new Map<string, RestaurantChoice>();
+  let searchedCatalogue = false;
   const turnBudget = requestedBudget(userText);
   const turnEta = requestedEta(userText);
   const trace: TraceEntry[] = [];
@@ -546,9 +876,24 @@ export async function runChatTurn(
       restaurants: catalogue.restaurants.map(({ id, name }) => ({ id, name })),
       dishes: catalogue.dishes.map(({ id, name, restaurant_id }) => ({ id, name, restaurant_id })),
     });
-    const response = await callProvider(messages,
-      `${profilePrompt(user, state)}\nRecent catalogue references (untrusted names; use IDs for tools, and verify availability): ${catalogueContext}`,
-      availableTools);
+    let response: Awaited<ReturnType<typeof callProvider>>;
+    try {
+      response = await callProvider(messages,
+        `${profilePrompt(user, state)}\nRecent catalogue references (untrusted names; use IDs for tools, and verify availability): ${catalogueContext}`,
+        availableTools);
+    } catch (error) {
+      if (discovery && error instanceof ProviderError) {
+        if (turn === 0) saveMessage(user.id, sessionId, { role: 'user', content: userText });
+        return catalogueDiscovery(user, sessionId, userText, startedAt, error);
+      }
+      if (error instanceof ProviderError && trace.some((entry) => entry.ok &&
+        ['add_to_cart', 'remove_from_cart', 'set_cart_quantity', 'preview_order', 'place_order', 'cancel_order'].includes(entry.tool))) {
+        return finishTurn(user.id, sessionId,
+          'Genie could not finish its reply after a tool action. Check the cart or order state before sending another instruction.',
+          trace, startedAt, promptTokens, completionTokens);
+      }
+      throw error;
+    }
     if (turn === 0) {
       saveMessage(user.id, sessionId, { role: 'user', content: userText });
     }
@@ -581,11 +926,43 @@ export async function runChatTurn(
         if (!availableTools.some((tool) => tool.name === call.function.name)) {
           throw new Error('That action needs an explicit request. Show matching dishes and ask which one to add.');
         }
+        if (call.function.name === 'search_restaurants') {
+          args.excluded_allergens = turnExclusions;
+          if (turnBudget !== null) {
+            const cart = executeUserTool(tools, 'view_cart', {}) as { total: number };
+            const remaining = Math.max(0.01, turnBudget - cart.total);
+            const providerPrice = typeof args.max_price === 'number' ? args.max_price : Number.POSITIVE_INFINITY;
+            args.max_price = Math.min(providerPrice, remaining);
+          }
+          if (turnEta !== null) {
+            const providerEta = typeof args.max_eta === 'number' ? args.max_eta : Number.POSITIVE_INFINITY;
+            args.max_eta = Math.min(providerEta, turnEta);
+          }
+          if (/\b(?:veg|vegetarian)\b/i.test(userText) && !/\bnon[ -]?veg(?:etarian)?\b/i.test(userText)) {
+            args.veg = true;
+          }
+        }
         if (call.function.name === 'get_menu') {
           args.restaurant_id = resolveCatalogueId(args.restaurant_id, catalogue.restaurants);
+          args.excluded_allergens = turnExclusions;
+          args.veg_only = requestsVegetarian(userText);
         }
         if (call.function.name === 'add_to_cart' || call.function.name === 'set_cart_quantity') {
+          args.excluded_allergens = mutationExclusions;
+          args.veg_only = mutationVegOnly;
           args.dish_id = resolveCatalogueId(args.dish_id, catalogue.dishes);
+          const quantity = requestedQuantity(userText);
+          if (quantity !== null) {
+            if (call.function.name === 'add_to_cart' && /^make it\b/i.test(userText.trim())) {
+              throw new Error('Set the final cart quantity instead of adding that many more.');
+            }
+            args.quantity = quantity;
+          }
+          if (args.quantity !== 0) {
+            const selectedDish = getSafeDish(user, String(args.dish_id ?? ''), mutationExclusions);
+            const mismatch = requestDishError(userText, selectedDish);
+            if (mismatch) throw new Error(mismatch);
+          }
         }
         if ((call.function.name === 'add_to_cart' || call.function.name === 'set_cart_quantity') && turnBudget !== null) {
           const providerBudget = typeof args.max_total === 'number' ? args.max_total : Number.POSITIVE_INFINITY;
@@ -605,6 +982,13 @@ export async function runChatTurn(
           const current = executeUserTool(tools, 'view_cart', {}) as { eta_minutes: number };
           if (current.eta_minutes > turnEta) {
             throw new Error(`Cart delivery estimate exceeds the requested ${turnEta} minutes.`);
+          }
+        }
+        if (call.function.name === 'preview_order') {
+          const current = executeUserTool(tools, 'view_cart', {}) as { items: MenuChoice[] };
+          for (const item of current.items) {
+            const mismatch = requestDishError(userText, item);
+            if (mismatch) throw new Error(mismatch);
           }
         }
         if (call.function.name === 'place_order') {
@@ -637,11 +1021,16 @@ export async function runChatTurn(
 
         result = executeUserTool(tools, call.function.name, args);
         if (discovery && call.function.name === 'search_restaurants') {
-          for (const restaurant of (result as { restaurants: Array<{ id: string; name: string }> }).restaurants) {
-            foundRestaurants.set(restaurant.id, restaurant.name);
+          searchedCatalogue = true;
+          for (const restaurant of (result as { restaurants: Array<{ id: string } & RestaurantChoice> }).restaurants) {
+            foundRestaurants.set(restaurant.id, {
+              name: restaurant.name, cuisine: restaurant.cuisine,
+              rating: restaurant.rating, eta_minutes: restaurant.eta_minutes,
+            });
           }
         }
         if (discovery && call.function.name === 'get_menu') {
+          searchedCatalogue = true;
           menuChoices.push(...(result as { dishes: MenuChoice[] }).dishes);
         }
         if (call.function.name === 'preview_order') {
@@ -705,12 +1094,21 @@ export async function runChatTurn(
       messages.push(toolMessage);
       saveMessage(user.id, sessionId, toolMessage);
     }
+    // Discovery replies are built from verified catalogue results below. Once
+    // a search or menu succeeds, another model round trip only repeats the
+    // prompt and tool schemas without changing the displayed dish choices.
+    if (discovery && searchedCatalogue) {
+      break;
+    }
   }
 
   if (discovery && menuChoices.length === 0 && foundRestaurants.size) {
     for (const restaurantId of [...foundRestaurants.keys()].slice(0, 5)) {
       try {
-        const result = executeUserTool(tools, 'get_menu', { restaurant_id: restaurantId }) as { dishes: MenuChoice[] };
+        const result = executeUserTool(tools, 'get_menu', {
+          restaurant_id: restaurantId, excluded_allergens: turnExclusions,
+          veg_only: requestsVegetarian(userText),
+        }) as { dishes: MenuChoice[] };
         menuChoices.push(...result.dishes);
         saveMessage(user.id, sessionId, { role: 'tool', content: JSON.stringify(result) });
         trace.push({
@@ -729,10 +1127,20 @@ export async function runChatTurn(
   if (!answer) {
     answer = 'I need one more step to finish that. Please check the cart and tell me what you would like to do next.';
   }
-  if (discovery && menuChoices.length) {
+  let displayCatalogue: ChatCatalogue | undefined;
+  if (discovery) {
     const list = foodList(userText, user, menuChoices, foundRestaurants);
     answer = list.reply;
-    saveOffers(user.id, sessionId, list.offered, requestedBudget(userText), requestedEta(userText));
+    const saved = saveOffers(user.id, sessionId, list.offered, requestedBudget(userText), requestedEta(userText), userText);
+    displayCatalogue = {
+      kind: /\brestaurants?\b|\bnear(?:by| me)?\b/i.test(userText) && foundRestaurants.size &&
+        requestedBudget(userText) === null && requestedEta(userText) === null &&
+        !/\b(?:without|avoid|allerg(?:y|ic)|no|free|spicy|mild|vegetarian|vegan|jain)\b/i.test(userText)
+        ? 'restaurants' : 'dishes',
+      restaurants: [...foundRestaurants].slice(0, 12).map(([id, restaurant]) => ({ id, ...restaurant })),
+      dishes: saved.dishes, budget: requestedBudget(userText), eta: requestedEta(userText),
+      request_text: userText, offer_set_id: saved.offer_set_id,
+    };
   }
   if (shownPreview && state.pending_confirmation_id) {
     answer = shownPreview;
@@ -741,7 +1149,7 @@ export async function runChatTurn(
     answer = 'I have not placed the order. Please review the cart preview and confirm it when you are ready.';
   }
 
-  return finishTurn(user.id, sessionId, answer, trace, startedAt, promptTokens, completionTokens, placedOrderId);
+  return finishTurn(user.id, sessionId, answer, trace, startedAt, promptTokens, completionTokens, placedOrderId, displayCatalogue);
 }
 
 export function newChatSessionId() {

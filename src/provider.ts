@@ -1,6 +1,26 @@
 import { z } from 'zod';
 import type { UserTool } from './userTools.js';
 
+export type ProviderErrorKind = 'rate_limit' | 'auth' | 'unavailable' | 'timeout' | 'network' | 'invalid_response';
+
+export class ProviderError extends Error {
+  constructor(
+    public readonly kind: ProviderErrorKind,
+    message: string,
+    public readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+    this.name = 'ProviderError';
+  }
+}
+
+function retryAfterSeconds(value: string | null) {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  const delay = Number.isFinite(seconds) ? seconds : (Date.parse(value) - Date.now()) / 1000;
+  return Number.isFinite(delay) && delay > 0 ? Math.ceil(delay) : undefined;
+}
+
 export type ToolCall = {
   id: string;
   type: 'function';
@@ -71,17 +91,26 @@ export async function callProvider(
       }),
       signal: AbortSignal.timeout(45_000),
     });
-  } catch {
-    throw new Error('Genie provider is unavailable or timed out.');
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new ProviderError('timeout', 'Genie provider timed out.');
+    }
+    throw new ProviderError('network', 'Genie provider could not be reached.');
   }
   if (!response.ok) {
-    throw new Error(`Genie provider returned HTTP ${response.status}.`);
+    if (response.status === 429) {
+      throw new ProviderError('rate_limit', 'Genie provider is rate limited.',
+        retryAfterSeconds(response.headers.get('retry-after')));
+    }
+    if (response.status === 401) throw new ProviderError('auth', 'Genie provider authentication failed.');
+    throw new ProviderError('unavailable', `Genie provider returned HTTP ${response.status}.`,
+      retryAfterSeconds(response.headers.get('retry-after')));
   }
   const parsed = responseSchema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) {
     console.warn('Genie provider response schema mismatch:', parsed.error.issues.map((issue) =>
       `${issue.path.join('.') || '<root>'}: ${issue.code}`).join(', '));
-    throw new Error('Genie provider returned an invalid response.');
+    throw new ProviderError('invalid_response', 'Genie provider returned an invalid response.');
   }
   return parsed.data;
 }

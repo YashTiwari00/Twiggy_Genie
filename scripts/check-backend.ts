@@ -118,6 +118,28 @@ try {
   db.prepare('UPDATE restaurants SET is_open = 0 WHERE id = ?').run(safe.restaurant_id);
   expectStatus(await call('POST', '/api/orders/preview', token), 400);
   db.prepare('UPDATE restaurants SET is_open = 1 WHERE id = ?').run(safe.restaurant_id);
+
+  const dairyDish = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d
+    JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.veg_type = 'veg'
+      AND d.allergens LIKE '%dairy%' LIMIT 1`).get() as { id: string; restaurant_id: string };
+  assert.ok(dairyDish);
+  const oneTurn = 'Show vegetarian food without dairy under ₹300';
+  const oneTurnUser = expectStatus(await call('POST', '/api/eval/token', undefined, {
+    ...profile, diet: 'nonveg', allergens: [], budget: 3000,
+  }), 200);
+  const filteredMenu = expectStatus(await call('GET',
+    `/api/restaurants/${dairyDish.restaurant_id}/menu?request_text=${encodeURIComponent(oneTurn)}`,
+    oneTurnUser.token), 200);
+  assert.ok(filteredMenu.dishes.every((dish: { allergens: string[]; veg_type: string }) =>
+    !dish.allergens.includes('dairy') && dish.veg_type === 'veg'));
+  const blockedDairy = expectStatus(await call('POST', '/api/cart/items', oneTurnUser.token, {
+    dish_id: dairyDish.id, request_text: oneTurn,
+  }), 400);
+  assert.match(blockedDairy.error, /dairy/);
+  assert.equal(expectStatus(await call('GET', '/api/cart', oneTurnUser.token), 200).items.length, 0);
+  expectStatus(await call('GET', `/api/restaurants?request_text=${encodeURIComponent('food without sesame')}`,
+    oneTurnUser.token), 400);
   const openPreview = expectStatus(await call('POST', '/api/orders/preview', token), 200);
   db.prepare('UPDATE restaurants SET is_open = 0 WHERE id = ?').run(safe.restaurant_id);
   expectStatus(await call('POST', '/api/orders', token, { confirmation_id: openPreview.confirmation_id }), 400);
@@ -134,8 +156,37 @@ try {
   expectStatus(await call('POST', '/api/cart/items', highUser.token, { dish_id: expensive.id, quantity }), 200);
   const highPreview = expectStatus(await call('POST', '/api/orders/preview', highUser.token), 200);
   assert.equal(highPreview.requires_extra_confirmation, true);
+  expectStatus(await call('POST', '/api/orders', otherToken, { confirmation_id: highPreview.confirmation_id, extra_confirmed: true }), 400);
+  const firstApproval = expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: highPreview.confirmation_id, extra_confirmed: true,
+  }), 200);
+  assert.equal(firstApproval.status, 'APPROVAL_REQUIRED');
+  assert.equal(firstApproval.order_id, undefined);
   expectStatus(await call('POST', '/api/orders', highUser.token, { confirmation_id: highPreview.confirmation_id }), 400);
-  expectStatus(await call('POST', '/api/orders', highUser.token, { confirmation_id: highPreview.confirmation_id, extra_confirmed: true }), 200);
+  const highOrder = expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: highPreview.confirmation_id, extra_confirmed: true,
+  }), 200);
+  assert.equal(highOrder.status, 'PLACED');
+  expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: highPreview.confirmation_id, extra_confirmed: true,
+  }), 400);
+  expectStatus(await call('POST', '/api/cart/items', highUser.token, { dish_id: expensive.id, quantity }), 200);
+  const changedHigh = expectStatus(await call('POST', '/api/orders/preview', highUser.token), 200);
+  assert.equal(expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: changedHigh.confirmation_id,
+  }), 200).status, 'APPROVAL_REQUIRED');
+  expectStatus(await call('POST', '/api/cart/items', highUser.token, { dish_id: safe.id }), 200);
+  expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: changedHigh.confirmation_id, extra_confirmed: true,
+  }), 400);
+  const expiringHigh = expectStatus(await call('POST', '/api/orders/preview', highUser.token), 200);
+  assert.equal(expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: expiringHigh.confirmation_id,
+  }), 200).status, 'APPROVAL_REQUIRED');
+  db.prepare('UPDATE confirmations SET expires_at = ? WHERE id = ?').run(Date.now() - 1, expiringHigh.confirmation_id);
+  expectStatus(await call('POST', '/api/orders', highUser.token, {
+    confirmation_id: expiringHigh.confirmation_id, extra_confirmed: true,
+  }), 400);
 
   console.log('Phase 1 backend checks passed: seed, REST auth, profile/catalogue scope, cart safety/isolation, confirmation lifecycle, high-value approval, cancellation.');
 } finally {

@@ -50,6 +50,7 @@ Produce reproducible evidence for at least 25 supplied intents, fix the most imp
 - [ ] Preserve and migrate the current hosted SQLite file, attach a Railway volume at `/data`, set `DATABASE_PATH=/data/twiggy.db`, and verify account/order persistence across a controlled restart. Build and local compiled health checks pass; the current relative path has no verified persistent mount.
 - [ ] Configure secrets in the host environment, seed the dataset, expose `/health`, `/api/*`, and `/mcp`, and document the base URL. Do not place model keys or user tokens in frontend code or Git.
 - [ ] Check the deployed REST, MCP real-client, and browser order path with test accounts. Verify persistence across a restart and that a closed restaurant and missing confirmation remain blocked.
+- [ ] After a safe redeploy, repeat the hosted Genie prompts `spicy vegetarian food under ₹300 in 30 minutes`, `vegetarian dinner without dairy under ₹350`, and a named restaurant menu. Inspect every displayed dish's price/ETA/allergens, add one exact choice, and confirm the cart agrees. Record failures and provider limits; local scripted checks alone do not close this gate.
 - [ ] Prepare the public GitHub repository after the brief unlock condition and a secret scan. Publishing and external deployment should use a concrete, reviewable configuration and the user's authorization.
 
 ## Exit gate

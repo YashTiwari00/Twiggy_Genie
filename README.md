@@ -112,7 +112,7 @@ The CodeGraph server is a development-time code indexing MCP, separate from Twig
 
 The model is not trusted to enforce policy. Cart writes and checkout validate diet, allergens, restaurant availability, and confirmation state in domain code. Confirmations expire after five minutes, bind to a user's current cart version and contents, and are consumed once. Carts over ₹2,000 require `extra_confirmed: true` when placing the order.
 
-See [PLAN.md](./PLAN.md) for delivery phases and acceptance criteria and [ARCHITECTURE.md](./ARCHITECTURE.md) for the current system design.
+See [PROJECT_GUIDE.md](./PROJECT_GUIDE.md) for the full feature, chat-flow, API, data-model, and function reference; [PLAN.md](./PLAN.md) for delivery phases and acceptance criteria; and [ARCHITECTURE.md](./ARCHITECTURE.md) for the shorter system design.
 
 ## Deployment preparation
 
@@ -125,6 +125,8 @@ For a single-service Railway deployment, connect the public repository after the
 After deployment, check `/health`, create a test user, use an MCP client against the hosted `/mcp`, and complete a browser cart and order. Restart the service and confirm the test cart or order is still present before claiming persistence. A volume supports one service instance and can cause a brief gap during redeploys; keep this hackathon setup to one instance. [Railway volume limits](https://docs.railway.com/volumes/reference).
 
 For a repeatable hosted REST and MCP smoke test, set `TWIGGY_BASE_URL` to your Railway app origin and run `npm run check:hosted`. The script creates a disposable eval user and simulated order, checks all eight required MCP schemas, invalid-token rejection, confirmation rejection/replay, and the search/menu/cart/preview/place/track path. It prints the order ID but never the bearer token. This checks a running service, not volume persistence across a restart.
+
+Groq HTTP 429 means a provider limit rejected the request; it is separate from login and Railway memory. Check the Groq project's Logs and Limits for the model used by `GENIE_MODEL` before retrying or running `eval:local`. A chat turn may make several provider requests, so request and token-per-minute limits can be reached with few user messages. Dish discovery now stops after one successful provider catalogue call in the local code, but a live reduction is not verified until that change is safely deployed and tested. Do not expose or commit API keys while diagnosing limits.
 
 ## Walkthrough notes
 

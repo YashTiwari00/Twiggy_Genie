@@ -43,7 +43,7 @@
           <div class="panel-heading chat-heading"><h2 id="chatTitle">Ask Genie</h2><span id="chatMode" class="mode-pill">Sign in to begin</span></div>
           <div id="messages" class="messages" role="log" aria-live="polite"><div class="bubble genie"><span class="bubble-mark">G</span><span>Hi! What are you craving? Tell me your budget or how soon you’d like it.</span></div></div>
           <div id="toolTrace" class="tool-trace hidden" aria-live="polite"></div>
-          <div id="results" class="results"></div>
+          <div id="results" class="results" aria-live="polite" aria-label="Current food results"></div>
           <div id="suggestions" class="suggestions"><button type="button" data-prompt="Spicy vegetarian food under ₹300">Spicy under ₹300</button><button type="button" data-prompt="Show me dinner without peanuts">No peanuts, please</button><button type="button" data-prompt="What can arrive in 30 minutes?">Food in 30 minutes</button></div>
           <form id="chatForm" class="composer"><label class="sr-only" for="prompt">Message Genie</label><input id="prompt" autocomplete="off" placeholder="Try: spicy vegetarian under ₹300…"><button id="send" class="send" type="submit" aria-label="Send message">↑</button></form>
           <p class="composer-note">Genie checks your saved food preferences before anything reaches the cart.</p>

@@ -11,6 +11,8 @@ import {
   login,
   placeOrder,
   previewOrder,
+  requestedAllergens,
+  requestsVegetarian,
   removeFromCart,
   setCartQuantity,
   searchRestaurants,
@@ -23,6 +25,7 @@ import {
 import { db } from './db.js';
 import { createUserTools, executeUserTool } from './userTools.js';
 import { newChatSessionId, runChatTurn } from './agent.js';
+import { ProviderError } from './provider.js';
 
 const app = Fastify({ logger: process.env.TWIGGY_NO_LISTEN !== '1' });
 const port = Number(process.env.PORT ?? 3000);
@@ -53,6 +56,8 @@ const cartItemSchema = z.object({
   dish_id: z.string().min(1),
   quantity: z.number().int().min(1).max(20).default(1),
   max_total: z.number().positive().optional(),
+  max_eta: z.number().positive().optional(),
+  request_text: z.string().max(2000).optional(),
 });
 
 const orderSchema = z.object({
@@ -72,6 +77,7 @@ const restaurantQuerySchema = z.object({
   max_price: z.coerce.number().positive().optional(),
   min_rating: z.coerce.number().min(0).max(5).optional(),
   max_eta: z.coerce.number().positive().optional(),
+  request_text: z.string().max(2000).optional(),
 });
 
 function authenticatedUser(
@@ -162,9 +168,12 @@ app.get('/api/restaurants', async (request, reply) => {
   if (!user) return reply;
   const parsed = restaurantQuerySchema.safeParse(request.query);
   if (!parsed.success) return sendError(reply, parsed.error.flatten());
-  return {
-    restaurants: searchRestaurants(user, parsed.data.q, parsed.data),
-  };
+  try {
+    const excluded_allergens = requestedAllergens(parsed.data.request_text ?? '');
+    return { restaurants: searchRestaurants(user, parsed.data.q, {
+      ...parsed.data, veg: parsed.data.veg || requestsVegetarian(parsed.data.request_text ?? ''), excluded_allergens,
+    }) };
+  } catch (error) { return sendError(reply, error); }
 });
 
 app.get<{ Params: { id: string } }>(
@@ -173,7 +182,9 @@ app.get<{ Params: { id: string } }>(
     const user = authenticatedUser(request, reply);
     if (!user) return reply;
     try {
-      return { dishes: getSafeMenu(user, request.params.id) };
+      const parsed = z.object({ request_text: z.string().max(2000).optional() }).parse(request.query);
+      return { dishes: getSafeMenu(user, request.params.id,
+        requestedAllergens(parsed.request_text ?? ''), requestsVegetarian(parsed.request_text ?? '')) };
     } catch (error) {
       return sendError(reply, error, 404);
     }
@@ -196,6 +207,9 @@ app.post('/api/cart/items', async (request, reply) => {
       parsed.data.dish_id,
       parsed.data.quantity,
       parsed.data.max_total,
+      parsed.data.max_eta,
+      requestedAllergens(parsed.data.request_text ?? ''),
+      requestsVegetarian(parsed.data.request_text ?? ''),
     );
   } catch (error) {
     return sendError(reply, error);
@@ -283,18 +297,27 @@ app.post('/api/chat', async (request, reply) => {
   if (!user) return reply;
   const parsed = chatSchema.safeParse(request.body);
   if (!parsed.success) return sendError(reply, parsed.error.flatten());
+  const sessionId = parsed.data.session_id ?? newChatSessionId();
 
   try {
     return await runChatTurn(
       user,
-      parsed.data.session_id ?? newChatSessionId(),
+      sessionId,
       parsed.data.message,
     );
   } catch (error) {
     const message =
       error instanceof Error ? error.message : 'Genie could not complete the request.';
-    const status = message.startsWith('Genie needs') ? 503 : 502;
-    return reply.code(status).send({ error: message });
+    const status = message.startsWith('Genie needs') ||
+      (error instanceof ProviderError && ['rate_limit', 'unavailable', 'timeout', 'network'].includes(error.kind))
+      ? 503 : 502;
+    return reply.code(status).send({
+      error: message, session_id: sessionId,
+      ...(error instanceof ProviderError ? {
+        provider_error: error.kind,
+        ...(error.retryAfterSeconds ? { retry_after_seconds: error.retryAfterSeconds } : {}),
+      } : {}),
+    });
   }
 });
 

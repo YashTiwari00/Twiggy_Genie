@@ -80,6 +80,46 @@ export type Cart = {
   budget_limit: number;
 };
 
+const allergenAliases: Record<string, string[]> = {
+  peanut: ['peanut', 'peanuts', 'groundnut', 'groundnuts'],
+  tree_nut: ['tree nut', 'tree nuts'],
+  dairy: ['dairy', 'milk'],
+  gluten: ['gluten'],
+  soy: ['soy', 'soya'],
+  shellfish: ['shellfish', 'prawn', 'prawns', 'shrimp'],
+  egg: ['egg', 'eggs'],
+};
+
+export function canonicalAllergens(values: string[]): string[] {
+  const canonical = values.flatMap((value) => {
+    const clean = value.toLowerCase().trim().replace(/[_-]/g, ' ').replace(/\s+/g, ' ');
+    if (clean === 'nut' || clean === 'nuts') return ['peanut', 'tree_nut'];
+    const found = Object.entries(allergenAliases).find(([key, aliases]) =>
+      key.replace('_', ' ') === clean || aliases.includes(clean));
+    if (!found) throw new Error(`I cannot verify the allergen "${value}". Save a supported restriction or clarify it.`);
+    return [found[0]];
+  });
+  return [...new Set(canonical)];
+}
+
+export function requestedAllergens(message: string): string[] {
+  const requests: string[] = [];
+  for (const match of message.matchAll(/\b(?:without|no|avoid|allergic to|allergy to)\s+([^.!?;]+)/gi)) {
+    const phrase = match[1].split(/\b(?:under|below|within|for|from|but|in my cart|to my cart)\b|,\s*(?:I|please)\b/i)[0]
+      .replace(/\b(?:dishes?|food|ingredients?|containing|with)\b/gi, ' ').trim();
+    requests.push(...phrase.split(/\s*(?:,|\band\b|\bor\b)\s*/i)
+      .map((value) => value.replace(/^(?:no|avoid)\s+/i, '').trim()).filter(Boolean));
+  }
+  for (const match of message.matchAll(/\b(tree[ -]?nuts?|[a-z_]+)[ -]free\b/gi)) {
+    requests.push(match[1]);
+  }
+  return canonicalAllergens(requests);
+}
+
+export function requestsVegetarian(message: string) {
+  return /\b(?:veg|vegetarian)\b/i.test(message) && !/\bnon[ -]?veg(?:etarian)?\b/i.test(message);
+}
+
 type OrderRow = {
   id: string;
   user_id: string;
@@ -216,6 +256,11 @@ function locationFor(user: Profile) {
   return { lat: user.lat ?? fallback.lat, lng: user.lng ?? fallback.lng };
 }
 
+function estimatedDishEta(user: Profile, prepMinutes: number, lat: number, lng: number) {
+  const location = locationFor(user);
+  return prepMinutes + Math.round(haversine(location.lat, location.lng, lat, lng) / 0.35);
+}
+
 function parseDish(dish: DishRow): Dish {
   return { ...dish, allergens: JSON.parse(dish.allergens) as string[] };
 }
@@ -227,9 +272,12 @@ export function getMenu(restaurantId: string): Dish[] {
   ).map(parseDish);
 }
 
-export function getSafeMenu(user: AuthenticatedProfile, restaurantId: string): Dish[] {
-  const restaurant = row<{ city: string; is_open: number }>(
-    'SELECT city, is_open FROM restaurants WHERE id = ?',
+export function getSafeMenu(user: AuthenticatedProfile, restaurantId: string, excludedAllergens: string[] = [], vegOnly = false): Array<Dish & {
+  eta_minutes: number; restaurant_name: string; restaurant_cuisine: string;
+}> {
+  canonicalAllergens([...user.allergens, ...excludedAllergens]);
+  const restaurant = row<{ city: string; is_open: number; lat: number; lng: number; name: string; cuisine: string }>(
+    'SELECT city, is_open, lat, lng, name, cuisine FROM restaurants WHERE id = ?',
     restaurantId,
   );
   if (!restaurant || restaurant.city !== user.city || !restaurant.is_open) {
@@ -237,15 +285,38 @@ export function getSafeMenu(user: AuthenticatedProfile, restaurantId: string): D
   }
   return getMenu(restaurantId).filter((dish) => {
     try {
-      checkDish(user, dish);
-      return true;
+      checkDish(user, dish, excludedAllergens);
+      return !vegOnly || dish.veg_type === 'veg';
     } catch {
       return false;
     }
-  });
+  }).map((dish) => ({
+    ...dish,
+    eta_minutes: estimatedDishEta(user, dish.prep_minutes, restaurant.lat, restaurant.lng),
+    restaurant_name: restaurant.name,
+    restaurant_cuisine: restaurant.cuisine,
+  }));
 }
 
-export function checkDish(user: Profile, dish: Dish) {
+export function getSafeDish(user: AuthenticatedProfile, dishId: string, excludedAllergens: string[] = []): Dish & { eta_minutes: number } {
+  const dishRow = row<DishRow>('SELECT * FROM dishes WHERE id = ?', dishId);
+  if (!dishRow) throw new Error('Dish not found.');
+  const dish = parseDish(dishRow);
+  const restaurant = row<{ is_open: number; city: string; lat: number; lng: number }>(
+    'SELECT is_open, city, lat, lng FROM restaurants WHERE id = ?', dish.restaurant_id,
+  );
+  if (!restaurant?.is_open) throw new Error('This restaurant is closed.');
+  if (restaurant.city !== user.city) {
+    throw new Error('This restaurant does not deliver to your profile city.');
+  }
+  checkDish(user, dish, excludedAllergens);
+  return {
+    ...dish,
+    eta_minutes: estimatedDishEta(user, dish.prep_minutes, restaurant.lat, restaurant.lng),
+  };
+}
+
+export function checkDish(user: Profile, dish: Dish, excludedAllergens: string[] = []) {
   if (user.diet === 'veg' && dish.veg_type !== 'veg') {
     throw new Error('This dish does not meet your vegetarian profile.');
   }
@@ -256,10 +327,9 @@ export function checkDish(user: Profile, dish: Dish) {
     throw new Error('This dish is not marked Jain-friendly.');
   }
 
-  const normalize = (value: string) =>
-    value.toLowerCase().trim().replace(/s$/, '');
-  const blocked = new Set(user.allergens.map(normalize));
-  const found = dish.allergens.find((allergen) => blocked.has(normalize(allergen)));
+  const blocked = new Set(canonicalAllergens([...user.allergens, ...excludedAllergens]));
+  const found = dish.allergens.find((allergen) =>
+    canonicalAllergens([allergen]).some((value) => blocked.has(value)));
   if (found) throw new Error(`This dish contains your allergen: ${found}.`);
 }
 
@@ -272,8 +342,10 @@ export function searchRestaurants(
     max_price?: number;
     min_rating?: number;
     max_eta?: number;
+    excluded_allergens?: string[];
   } = {},
 ) {
+  canonicalAllergens([...user.allergens, ...(filters.excluded_allergens ?? [])]);
   const candidates = rows<RestaurantRow>(
     `SELECT * FROM restaurants
      WHERE city = ? AND is_open = 1 AND (
@@ -302,7 +374,7 @@ export function searchRestaurants(
 
     const safeDishes = getMenu(restaurant.id).filter((dish) => {
       try {
-        checkDish(user, dish);
+        checkDish(user, dish, filters.excluded_allergens);
         return (
           (restaurantMatchesQuery || dish.name.toLowerCase().includes(query.toLowerCase())) &&
           (!filters.veg || dish.veg_type === 'veg') &&
@@ -314,12 +386,8 @@ export function searchRestaurants(
     });
     if (safeDishes.length === 0) return [];
 
-    const location = locationFor(user);
-    const travelMinutes = Math.round(
-      haversine(location.lat, location.lng, restaurant.lat, restaurant.lng) / 0.35,
-    );
     const etaMinutes = Math.min(
-      ...safeDishes.map((dish) => dish.prep_minutes + travelMinutes),
+      ...safeDishes.map((dish) => estimatedDishEta(user, dish.prep_minutes, restaurant.lat, restaurant.lng)),
     );
     if (filters.max_eta && etaMinutes > filters.max_eta) return [];
 
@@ -345,33 +413,21 @@ export function addToCart(
   quantity = 1,
   maxTotal?: number,
   maxEta?: number,
+  excludedAllergens: string[] = [],
+  vegOnly = false,
 ) {
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
     throw new Error('Quantity must be between 1 and 20.');
   }
 
-  const dishRow = row<DishRow>('SELECT * FROM dishes WHERE id = ?', dishId);
-  if (!dishRow) throw new Error('Dish not found.');
-  const dish = parseDish(dishRow);
-  const restaurant = row<{ is_open: number; city: string; lat: number; lng: number }>(
-    'SELECT is_open, city, lat, lng FROM restaurants WHERE id = ?',
-    dish.restaurant_id,
-  );
-  if (!restaurant?.is_open) throw new Error('This restaurant is closed.');
-  if (restaurant.city !== user.city) {
-    throw new Error('This restaurant does not deliver to your profile city.');
-  }
-  checkDish(user, dish);
+  const dish = getSafeDish(user, dishId, excludedAllergens);
+  if (vegOnly && dish.veg_type !== 'veg') throw new Error('This dish is not vegetarian as requested.');
 
   if (maxEta !== undefined) {
     if (!Number.isFinite(maxEta) || maxEta <= 0) {
       throw new Error('Requested delivery time must be greater than zero.');
     }
-    const location = locationFor(user);
-    const dishEta = dish.prep_minutes + Math.round(
-      haversine(location.lat, location.lng, restaurant.lat, restaurant.lng) / 0.35,
-    );
-    const nextEta = Math.max(viewCart(user).eta_minutes, dishEta);
+    const nextEta = Math.max(viewCart(user).eta_minutes, dish.eta_minutes);
     if (nextEta > maxEta) {
       throw new Error(`This dish would take about ${nextEta} minutes, above your ${maxEta}-minute limit.`);
     }
@@ -448,15 +504,17 @@ export function setCartQuantity(
   quantity: number,
   maxTotal?: number,
   maxEta?: number,
+  excludedAllergens: string[] = [],
+  vegOnly = false,
 ) {
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > 20) {
     throw new Error('Quantity must be between 0 and 20.');
   }
   const existing = viewCart(user).items.find((item) => item.id === dishId);
   if (quantity === 0) return removeFromCart(user, dishId);
-  if (!existing) return addToCart(user, dishId, quantity, maxTotal, maxEta);
+  if (!existing) return addToCart(user, dishId, quantity, maxTotal, maxEta, excludedAllergens, vegOnly);
   if (quantity > existing.quantity) {
-    return addToCart(user, dishId, quantity - existing.quantity, maxTotal, maxEta);
+    return addToCart(user, dishId, quantity - existing.quantity, maxTotal, maxEta, excludedAllergens, vegOnly);
   }
   if (maxTotal !== undefined && viewCart(user).total - existing.price * (existing.quantity - quantity) > maxTotal) {
     throw new Error(`This would exceed your requested cart budget of ₹${maxTotal}.`);
@@ -494,12 +552,8 @@ export function viewCart(user: AuthenticatedProfile): Cart {
     };
   });
   const total = items.reduce((sum, item) => sum + item.line_total, 0);
-  const location = locationFor(user);
   const etaMinutes = items.reduce((maximum, item) => {
-    const travelMinutes = Math.round(
-      haversine(location.lat, location.lng, item.lat, item.lng) / 0.35,
-    );
-    return Math.max(maximum, item.prep_minutes + travelMinutes);
+    return Math.max(maximum, estimatedDishEta(user, item.prep_minutes, item.lat, item.lng));
   }, 0);
   const settings = row<{ version: number; budget_limit: number | null }>(
     'SELECT version, budget_limit FROM carts WHERE user_id = ?',
@@ -560,7 +614,9 @@ export function previewOrder(user: AuthenticatedProfile) {
   const confirmationId = randomUUID();
   const expiresAt = Date.now() + 5 * 60_000;
   db.prepare(
-    'INSERT INTO confirmations VALUES (?, ?, ?, ?, ?, 0)',
+    `INSERT INTO confirmations
+      (id, user_id, fingerprint, total, expires_at, consumed)
+      VALUES (?, ?, ?, ?, ?, 0)`,
   ).run(
     confirmationId,
     user.id,
@@ -589,6 +645,7 @@ export function placeOrder(
     total: number;
     expires_at: number;
     consumed: number;
+    first_approved_at: number | null;
   }>('SELECT * FROM confirmations WHERE id = ? AND user_id = ?', confirmationId, user.id);
   const cart = viewCart(user);
   validateCart(user, cart);
@@ -601,8 +658,19 @@ export function placeOrder(
   ) {
     throw new Error('Confirmation is invalid, expired, or no longer matches your cart. Preview again.');
   }
+  if (confirmation.total > 2000 && confirmation.first_approved_at === null) {
+    db.prepare(`UPDATE confirmations SET first_approved_at = ?
+      WHERE id = ? AND user_id = ? AND first_approved_at IS NULL AND consumed = 0`)
+      .run(Date.now(), confirmationId, user.id);
+    return {
+      status: 'APPROVAL_REQUIRED',
+      total: cart.total,
+      eta_minutes: cart.eta_minutes,
+      requires_extra_confirmation: true,
+    };
+  }
   if (confirmation.total > 2000 && !extraConfirmed) {
-    throw new Error('Orders above ₹2,000 require a second explicit confirmation.');
+    throw new Error('Orders above ₹2,000 require a separate second explicit confirmation.');
   }
 
   const orderId = randomUUID();

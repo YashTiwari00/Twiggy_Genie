@@ -113,6 +113,13 @@ if (!cartColumns.some((column) => column.name === 'budget_limit')) {
   db.exec('ALTER TABLE carts ADD COLUMN budget_limit REAL');
 }
 
+const confirmationColumns = db
+  .prepare('PRAGMA table_info(confirmations)')
+  .all() as Array<{ name: string }>;
+if (!confirmationColumns.some((column) => column.name === 'first_approved_at')) {
+  db.exec('ALTER TABLE confirmations ADD COLUMN first_approved_at INTEGER');
+}
+
 function seed(file: string, table: 'restaurants' | 'dishes') {
   const filePath = path.resolve('1797832421911-twiggy_genie_v1/twiggy_genie_v1', file);
   if (!fs.existsSync(filePath)) throw new Error(`Dataset file not found: ${filePath}`);

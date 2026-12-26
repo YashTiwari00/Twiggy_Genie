@@ -10,6 +10,7 @@ let directConfirmation = null;
 let directSecondConfirmation = false;
 let busy = false;
 let trackingTimer = null;
+let resultsVersion = 0;
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -25,6 +26,7 @@ function notice(message, isError = false) {
 }
 
 function resetConversation() {
+  resultsVersion += 1;
   sessionId = '';
   sessionStorage.removeItem('twiggy-chat-session');
   $('#messages').innerHTML = '<div class="bubble genie"><span class="bubble-mark">G</span><span>Hi! What are you craving? Tell me your budget or how soon you’d like it.</span></div>';
@@ -84,6 +86,9 @@ async function api(url, options = {}) {
     }
     const error = new Error(typeof data.error === 'string' ? data.error : `Request failed (${response.status}).`);
     error.status = response.status;
+    error.sessionId = data.session_id;
+    error.retryAfterSeconds = data.retry_after_seconds;
+    error.providerError = data.provider_error;
     throw error;
   }
   return data;
@@ -205,7 +210,7 @@ function renderGenieReply(text) {
       }
       const item = document.createElement('li');
       const itemText = (ordered || bullet)[1];
-      const parts = itemText.split(/\s+-\s+(?=(?:Cuisine|Rating|ETA):)/i);
+      const parts = itemText.split(/\s+[—-]\s+/);
       if (parts.length > 1) {
         const name = document.createElement('strong');
         name.className = 'reply-item-title';
@@ -313,66 +318,126 @@ async function loadCart() {
   renderCart(result);
 }
 
-function requestedBudget(text) {
-  const match = text.match(/(?:under|below|within|budget(?: of)?|max(?:imum)?)\s*(?:₹|rs\.?\s*)?(\d+)/i);
-  return match ? Number(match[1]) : null;
-}
-
-async function showLocalCatalogueMatches(text) {
-  const requestToken = token;
-  const budget = requestedBudget(text);
-  const eta = text.match(/(?:within|in|under)\s+(\d+)\s*(?:min|minutes)/i)?.[1];
-  const params = new URLSearchParams();
-  if (budget) params.set('max_price', String(budget));
-  if (eta) params.set('max_eta', eta);
-  const { restaurants } = await api(`/api/restaurants?${params}`);
-  if (token !== requestToken) return;
-  const menus = await Promise.all(restaurants.slice(0, 12).map(async (restaurant) => {
-    const menu = await api(`/api/restaurants/${encodeURIComponent(restaurant.id)}/menu`);
-    return menu.dishes.map((dish) => ({ ...dish, restaurant_name: restaurant.name }));
-  }));
-  if (token !== requestToken) return;
-  const asksMild = /less spicy|mild/i.test(text);
-  const asksSpicy = /spicy|hot/i.test(text) && !asksMild;
-  const dishes = menus.flat().filter((dish) =>
-    (!budget || dish.price <= budget) &&
-    (!asksMild || dish.spice_level <= 2) &&
-    (!asksSpicy || dish.spice_level >= 3),
-  ).sort((a, b) => b.rating - a.rating);
-  $('#chatMode').textContent = 'Catalogue mode';
-  $('#chatMode').classList.remove('ready');
-  addBubble('Live Genie needs a model key. These are catalogue matches from your saved profile.');
-  showDishResults(dishes, budget);
-}
-
-function showDishResults(items, budget) {
-  const results = $('#results');
-  results.replaceChildren();
-  if (!items.length) {
-    const empty = document.createElement('p');
-    empty.className = 'empty-results';
-    empty.textContent = 'No open-menu matches found. Try a different price or spice level.';
-    results.append(empty);
-    return;
-  }
-  items.slice(0, 6).forEach((dish) => {
-    const row = document.createElement('div');
-    row.className = 'dish-card';
-    row.innerHTML = `<div><strong>${escapeHtml(dish.name)}</strong><div class="dish-meta">${escapeHtml(dish.restaurant_name)}, ${money(dish.price)}, ${dish.prep_minutes} minute prep</div></div><button type="button" class="add">Add</button>`;
-    row.querySelector('button').addEventListener('click', async (event) => {
-      const button = event.currentTarget;
-      button.disabled = true;
-      try {
-        const updated = await api('/api/cart/items', { method: 'POST', body: JSON.stringify({ dish_id: dish.id, quantity: 1, max_total: budget || undefined }) });
-        invalidatePreview();
-        renderCart(updated);
-        addBubble(`${dish.name} added to your cart.`);
-        notice('');
-      } catch (error) { notice(error.message, true); }
-      finally { button.disabled = false; }
+async function addListedDish(dish, limits, button) {
+  button.disabled = true;
+  const previous = button.textContent;
+  button.textContent = 'Adding…';
+  try {
+    const updated = await api('/api/cart/items', {
+      method: 'POST',
+      body: JSON.stringify({
+        dish_id: dish.id, quantity: 1,
+        max_total: limits.budget || undefined,
+        max_eta: limits.eta || undefined,
+        request_text: limits.request_text || undefined,
+      }),
     });
-    results.append(row);
+    invalidatePreview();
+    renderCart(updated);
+    notice(`${dish.name} added to your cart.`);
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = previous;
+  }
+}
+
+function dishResult(dish, limits) {
+  const row = document.createElement('div');
+  row.className = 'catalogue-dish';
+  if (dish.position && limits.offer_set_id) {
+    row.dataset.offerSetId = limits.offer_set_id;
+    row.dataset.position = String(dish.position);
+  }
+  row.dataset.dishId = dish.dish_id || dish.id;
+  row.dataset.restaurantId = dish.restaurant_id;
+  const description = document.createElement('div');
+  description.className = 'catalogue-dish-copy';
+  const title = document.createElement('strong');
+  title.textContent = dish.position ? `${dish.position}. ${dish.name}` : dish.name;
+  const meta = document.createElement('span');
+  meta.className = 'catalogue-meta';
+  meta.textContent = [dish.restaurant_name, Number.isFinite(dish.eta_minutes) ? `About ${dish.eta_minutes} min` : ''].filter(Boolean).join(', ');
+  description.append(title, meta);
+  const price = document.createElement('strong');
+  price.className = 'catalogue-price';
+  price.textContent = money(dish.price);
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'add';
+  add.textContent = 'Add';
+  add.setAttribute('aria-label', `Add ${dish.name} from ${dish.restaurant_name} to cart`);
+  add.addEventListener('click', () => addListedDish(dish, limits, add));
+  row.append(description, price, add);
+  return row;
+}
+
+function restaurantResult(restaurant, limits, version) {
+  const details = document.createElement('details');
+  details.className = 'catalogue-restaurant';
+  const heading = document.createElement('summary');
+  const copy = document.createElement('span');
+  const name = document.createElement('strong');
+  name.textContent = restaurant.name;
+  const meta = document.createElement('span');
+  meta.className = 'catalogue-meta';
+  meta.textContent = [restaurant.cuisine,
+    Number.isFinite(restaurant.rating) ? `${restaurant.rating.toFixed(1)} rating` : '',
+    Number.isFinite(restaurant.eta_minutes) ? `From ${restaurant.eta_minutes} min` : '',
+  ].filter(Boolean).join(', ');
+  copy.append(name, meta);
+  const affordance = document.createElement('span');
+  affordance.className = 'catalogue-open';
+  affordance.textContent = 'View menu';
+  heading.append(copy, affordance);
+  const menu = document.createElement('div');
+  menu.className = 'catalogue-menu';
+  details.append(heading, menu);
+  details.addEventListener('toggle', async () => {
+    affordance.textContent = details.open ? 'Close menu' : 'View menu';
+    if (!details.open || details.dataset.loaded) return;
+    menu.textContent = 'Loading menu…';
+    try {
+      const query = new URLSearchParams({ request_text: limits.request_text || '' });
+      const response = await api(`/api/restaurants/${encodeURIComponent(restaurant.id)}/menu?${query}`);
+      if (version !== resultsVersion || !details.isConnected) return;
+      const dishes = response.dishes.filter((dish) =>
+        (!limits.budget || dish.price <= limits.budget) &&
+        (!limits.eta || dish.eta_minutes <= limits.eta));
+      menu.replaceChildren();
+      if (!dishes.length) {
+        menu.textContent = 'No dishes match these limits. Try a different request.';
+      } else {
+        dishes.forEach((dish) => menu.append(dishResult(dish, limits)));
+      }
+      details.dataset.loaded = 'true';
+    } catch (error) {
+      if (version === resultsVersion) menu.textContent = `Menu unavailable: ${error.message}. Close and reopen to retry.`;
+    }
   });
+  return details;
+}
+
+function showCatalogueResults(catalogue) {
+  const results = $('#results');
+  resultsVersion += 1;
+  const version = resultsVersion;
+  results.replaceChildren();
+  const isRestaurants = catalogue.kind === 'restaurants' && catalogue.restaurants.length;
+  const items = isRestaurants ? catalogue.restaurants : catalogue.dishes;
+  if (!items.length) return;
+  const heading = document.createElement('div');
+  heading.className = 'catalogue-heading';
+  const title = document.createElement('strong');
+  title.textContent = isRestaurants ? 'Open restaurants' : catalogue.kind === 'menu' ? 'From the menu' : 'Matching dishes';
+  const count = document.createElement('span');
+  count.textContent = `${items.length} ${isRestaurants ? 'places' : 'choices'}`;
+  heading.append(title, count);
+  results.append(heading);
+  items.forEach((item) => results.append(isRestaurants
+    ? restaurantResult(item, catalogue, version)
+    : dishResult(item, catalogue)));
 }
 
 async function sendChat(message) {
@@ -384,6 +449,7 @@ async function sendChat(message) {
   $('#prompt').disabled = true;
   $('#prompt').value = '';
   $('#results').replaceChildren();
+  resultsVersion += 1;
   showTrace([]);
   notice('');
   addBubble(message, 'user');
@@ -397,23 +463,30 @@ async function sendChat(message) {
     sessionId = reply.session_id;
     sessionStorage.setItem('twiggy-chat-session', sessionId);
     showTrace(reply.tool_trace || []);
-    addBubble(reply.reply, 'genie', true);
+    if (reply.catalogue && (reply.catalogue.dishes?.length || reply.catalogue.restaurants?.length)) {
+      const intro = reply.catalogue.kind === 'restaurants'
+        ? reply.reply.split('\n')[0]
+        : reply.reply.split('\n')[0];
+      addBubble(intro, 'genie', true);
+      showCatalogueResults(reply.catalogue);
+    } else {
+      addBubble(reply.reply, 'genie', true);
+    }
     if (reply.order_id) await setTrackedOrder(reply.order_id);
     invalidatePreview();
     await loadCart();
-    $('#chatMode').textContent = 'Genie ready';
-    $('#chatMode').classList.add('ready');
+    $('#chatMode').textContent = reply.fallback ? 'Catalogue mode' : 'Genie ready';
+    $('#chatMode').classList.toggle('ready', !reply.fallback);
     notice('');
   } catch (error) {
     if (token !== requestToken) return;
-    let recovered = false;
-    if (error.status === 503 && /GENIE_API_KEY|GENIE_MODEL/.test(error.message)) {
-      try { await showLocalCatalogueMatches(message); recovered = true; }
-      catch (fallbackError) { notice(fallbackError.message, true); }
-    } else {
-      notice(error.message, true);
+    if (error.sessionId) {
+      sessionId = error.sessionId;
+      sessionStorage.setItem('twiggy-chat-session', sessionId);
     }
-    if (!recovered && token) {
+    const retry = error.retryAfterSeconds ? ` Try again after ${error.retryAfterSeconds} seconds.` : '';
+    notice(`${error.message}${retry}`, true);
+    if (token) {
       $('#prompt').value = message;
       addBubble('I could not complete that request. Your message is ready to retry.');
     }
@@ -562,8 +635,21 @@ $('#modal').addEventListener('close', () => {
 $('#confirm').addEventListener('click', async () => {
   if (!directConfirmation) return;
   if (directConfirmation.requires_extra_confirmation && !directSecondConfirmation) {
-    directSecondConfirmation = true;
-    $('#confirm').textContent = `Confirm order for ${money(directConfirmation.total)}`;
+    $('#confirm').disabled = true;
+    try {
+      const approval = await api('/api/orders', {
+        method: 'POST',
+        body: JSON.stringify({ confirmation_id: directConfirmation.confirmation_id }),
+      });
+      if (approval.status !== 'APPROVAL_REQUIRED') throw new Error('Could not record the first approval.');
+      directSecondConfirmation = true;
+      $('#confirm').textContent = `Confirm order for ${money(directConfirmation.total)}`;
+    } catch (error) {
+      if (/confirmation is invalid|expired|no longer matches your cart/i.test(error.message)) {
+        invalidatePreview();
+        notice(error.message, true);
+      } else showPreviewError(error.message);
+    } finally { $('#confirm').disabled = false; }
     return;
   }
   $('#confirm').disabled = true;

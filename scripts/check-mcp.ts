@@ -127,8 +127,25 @@ try {
   await call(b, 'add_to_cart', { dish_id: expensive.id, quantity });
   const high = await call(b, 'preview_order');
   assert.equal(high.requires_extra_confirmation, true);
+  await reject(a, 'place_order', { confirmation_id: high.confirmation_id, extra_confirmed: true });
+  const firstApproval = await call(b, 'place_order', { confirmation_id: high.confirmation_id, extra_confirmed: true });
+  assert.equal(firstApproval.status, 'APPROVAL_REQUIRED');
+  assert.equal(firstApproval.order_id, undefined);
   await reject(b, 'place_order', { confirmation_id: high.confirmation_id });
   assert.equal((await call(b, 'place_order', { confirmation_id: high.confirmation_id, extra_confirmed: true })).status, 'PLACED');
+  await reject(b, 'place_order', { confirmation_id: high.confirmation_id, extra_confirmed: true });
+
+  const dairyDish = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d
+    JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.veg_type = 'veg'
+      AND d.allergens LIKE '%dairy%' AND d.allergens NOT LIKE '%peanut%' LIMIT 1`)
+    .get() as { id: string; restaurant_id: string };
+  assert.ok(dairyDish);
+  const dairyFreeMenu = await call(b, 'get_menu', {
+    restaurant_id: dairyDish.restaurant_id, excluded_allergens: ['dairy'],
+  });
+  assert.ok(dairyFreeMenu.dishes.every((dish: { allergens: string[] }) => !dish.allergens.includes('dairy')));
+  await reject(b, 'add_to_cart', { dish_id: dairyDish.id, excluded_allergens: ['dairy'] });
 
   console.log('Phase 2 MCP checks passed: real HTTP client, eight schemas, auth, safety, isolation, confirmation lifecycle, high-value approval.');
 } finally {
