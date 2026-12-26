@@ -6,12 +6,13 @@ Produce reproducible evidence for at least 25 supplied intents, fix the most imp
 
 ## Starting point
 
-- `scripts/evaluate.ts` creates an isolated eval user for each intent, calls `/api/chat`, reads the cart, and writes an ignored local report. Four user-run 25-intent OpenRouter reports recorded 18/25, 21/25, 15/25, then 12/25. The latest run completed only 14 responses: 12 passed, 2 task failures, and 11 OpenRouter HTTP 402 errors. A post-routing-fix 3-intent calibration passed 3/3. The 402 limit source remains unknown, so another full run should wait until account/key limits are checked.
+- `scripts/evaluate.ts` creates an isolated eval user for each intent, calls `/api/chat`, reads the cart, and writes an ignored local report. Five 25-intent OpenRouter reports recorded 18/25, 21/25, 15/25, 12/25, then 6/25. The latest PC-network run completed only 9 responses: 6 passed, 3 task failures, and 16 OpenRouter HTTP 402 errors. Its calibration completed 2/3 without provider errors. A read-only account inspection showed -$0.13 available credits; pause paid reruns until credits are available.
 - The supplied `intents.json` has 40 cases across six cities. Its expected fields cover diet, allergen, total budget, clarification, refusal/alternative, second confirmation, and injection resistance.
 - The scorer now separates empty-cart task misses, policy violations, and request errors, and excludes errored cases from response averages. Its heuristic checks still need calibration against more live traces before publishing final numbers.
 - `README.md` and `ARCHITECTURE.md` contain stale pre-frontend text; `README.md` also has an appended NUL-encoded fragment. The documentation needs a clean pass.
-- The local SQLite database works for development. The user reports a Railway deployment at `https://twiggygenie-production-e72c0586.up.railway.app`; `/health` responds and `/mcp` denies an unauthenticated request. A `/data` HTTP request correctly returns 404 because the intended volume path is internal. The volume configuration, restart persistence, and authenticated hosted REST/MCP/browser flow are not yet verified. The user says the code has been pushed, but public repository visibility has not been independently verified.
-- Phase 4's live menu/cart and exact dish-selection flow were confirmed by the user. Precise mobile, keyboard, offline retry, and stale-preview checks remain unverified. This phase does not mark Phase 4 complete.
+- The local SQLite database works for development. The Railway deployment at `https://twiggygenie-production-e72c0586.up.railway.app` passed hosted browser signup/order/tracking and a real authenticated MCP client flow. `/data` is a planned internal volume path, so its HTTP route correctly returns 404. Production currently sets `DATABASE_PATH=./data/twiggy.db`; no attached volume was visible on the Railway Architecture canvas. Preserve and migrate existing SQLite data before changing the path, then verify persistence across a service restart. The user says the code has been pushed, but public repository visibility has not been independently verified.
+- Phase 4's hosted menu/cart/checkout/tracking flow, a precise 390-pixel mobile viewport, desktop layout, and visible keyboard focus were observed. Offline retry and stale-preview/error checks remain unverified. This phase does not mark Phase 4 complete.
+- The user selected Groq's free API for future live Genie calls. The provider adapter remains OpenAI-compatible; the default base URL and example configuration now target Groq `openai/gpt-oss-20b`. Existing OpenRouter runs remain historical; a Groq live calibration and full evaluation have not yet been measured.
 
 ## Work order
 
@@ -46,7 +47,7 @@ Produce reproducible evidence for at least 25 supplied intents, fix the most imp
 
 ### 5.5 Deployment and public delivery
 
-- [ ] Confirm the provisional Railway single-service target with a `/data` volume. Build and local compiled health checks pass; storage across hosted restarts must be verified before claiming a deployed order flow.
+- [ ] Preserve and migrate the current hosted SQLite file, attach a Railway volume at `/data`, set `DATABASE_PATH=/data/twiggy.db`, and verify account/order persistence across a controlled restart. Build and local compiled health checks pass; the current relative path has no verified persistent mount.
 - [ ] Configure secrets in the host environment, seed the dataset, expose `/health`, `/api/*`, and `/mcp`, and document the base URL. Do not place model keys or user tokens in frontend code or Git.
 - [ ] Check the deployed REST, MCP real-client, and browser order path with test accounts. Verify persistence across a restart and that a closed restaurant and missing confirmation remain blocked.
 - [ ] Prepare the public GitHub repository after the brief unlock condition and a secret scan. Publishing and external deployment should use a concrete, reviewable configuration and the user's authorization.

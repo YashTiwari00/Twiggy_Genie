@@ -11,15 +11,15 @@ Web/API client ─ bearer token┘                         │
 
 The product MCP endpoint and REST routes call the same domain functions. `src/domain.ts` owns identity creation, catalogue search, cart operations, safety checks, preview confirmation, order placement, and order lifecycle behavior. `src/db.ts` owns schema creation and idempotent dataset seeding.
 
-For the hosted setup, the same Fastify service serves the browser, REST API, and MCP endpoint. The intended Railway instance mounts `/data` and writes the SQLite database there through `DATABASE_PATH`. The user reports a live `/health` response and an unauthenticated `/mcp` rejection; the actual volume configuration, persistence after restart, and authenticated hosted MCP flow still require checks. [Railway volume guidance](https://docs.railway.com/volumes).
+For the hosted setup, the same Fastify service serves the browser, REST API, and MCP endpoint. The intended Railway storage is a volume at `/data` with `DATABASE_PATH=/data/twiggy.db`. The inspected production variable is instead `DATABASE_PATH=./data/twiggy.db`, and no volume was visible on the Railway Architecture canvas. The hosted browser and an official authenticated MCP client completed simulated order flows, and a page reload restored a test order. Existing SQLite data must be preserved before switching paths; persistence across a Railway restart is unverified. [Railway volume guidance](https://docs.railway.com/volumes).
 
 ```mermaid
 flowchart LR
   Browser --> Service[Fastify service]
   MCPClient[MCP client] --> Service
   Service --> Domain[Shared domain rules]
-  Service --> Provider[OpenRouter tool calling]
-  Domain --> SQLite[(SQLite on /data volume)]
+  Service --> Provider[Groq tool calling]
+  Domain --> SQLite[(SQLite in service filesystem; volume planned)]
 ```
 
 ## Identity and isolation

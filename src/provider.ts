@@ -44,7 +44,7 @@ export async function callProvider(
   tools: UserTool[],
 ) {
   ensureProviderConfigured();
-  const baseUrl = (process.env.GENIE_API_BASE_URL ?? 'https://api.openai.com/v1')
+  const baseUrl = (process.env.GENIE_API_BASE_URL ?? 'https://api.groq.com/openai/v1')
     .replace(/\/+$/, '');
   let response: Response;
   try {

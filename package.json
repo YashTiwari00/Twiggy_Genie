@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "check:backend": "tsx scripts/check-backend.ts",
     "check:mcp": "tsx scripts/check-mcp.ts",
+    "check:hosted": "tsx scripts/check-hosted-mcp.ts",
     "check:agent": "tsx scripts/check-agent.ts",
     "eval": "tsx scripts/evaluate.ts",
     "eval:calibrate": "tsx scripts/run-local-eval.ts --calibration",

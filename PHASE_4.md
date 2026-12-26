@@ -54,7 +54,7 @@ The user will control the browser. Keep Phase 4 open until the observations belo
 5. Change a cart quantity or profile preference, then open a new preview. Confirm its items and total reflect the current cart. An expired confirmation should close the dialog and ask for another preview.
 6. After a restaurant search, request the menu of one restaurant by name. The menu should list actual dishes and show a successful `get menu` trace. Send "Add <exact dish name> to my cart"; the cart should show that dish and an `add to cart` trace. For a discovery list, also try shorthand such as "add medu vada large chaat hub 1" and confirm only that exact dish is added within the prior budget. An unmatched name must leave the cart unchanged.
 
-The user reported the menu and cart path working after the handoff fix and later said the exact dish-selection fix is now fine. The other browser checks above still need observations before the Phase 4 gate closes.
+The user reported the menu/cart path working and later confirmed the exact dish-selection fix. A later hosted browser check observed signup, read-only discovery, exact add, preview/place/track, desktop and 390 × 844 mobile layouts with no page overflow, and a visible Tab focus outline. Offline retry, stale preview, and checkout error recovery still need observations before the Phase 4 gate closes.
 
 ## Scope
 
