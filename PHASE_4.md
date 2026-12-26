@@ -47,7 +47,7 @@ The page must work as a complete signed-in ordering flow without manual database
 
 The user will control the browser. Keep Phase 4 open until the observations below are reported; do not infer a pass from code checks alone.
 
-1. Open the local app, sign in, and send “Spicy vegetarian food under ₹300”. Confirm the restaurants are one numbered list with cuisine, rating, and ETA grouped beneath each name, plus a tool trace below the reply.
+1. Open the local app, sign in with an empty cart, and send “Spicy vegetarian food under ₹300”. Confirm Genie lists actual dishes with restaurant names and prices, the tool trace shows catalogue/menu reads, and the cart stays empty. Then send “Add <exact dish name> to my cart” and confirm the cart changes only on that turn.
 2. In Chrome DevTools, choose a 390 × 844 mobile viewport. Check the chat, composer, profile, cart, and order sections for horizontal scrolling, clipped controls, and unreadable text. Repeat at desktop width.
 3. With DevTools Network set to Offline, submit a message. Confirm an error appears and the same text returns to the composer. Set Network back to Online and send it again.
 4. Use Tab and Shift+Tab through the page, including the order dialog. Confirm the focus outline stays visible. Open a cart preview, close it with Escape, and reopen it; a previous extra confirmation must not carry over.

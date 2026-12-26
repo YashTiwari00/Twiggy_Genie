@@ -121,6 +121,36 @@ try {
   assert.equal(scripted.length, 0);
   assert.ok(providerRequests[0].tools.some((entry: { function: { name: string } }) => entry.function.name === 'set_cart_quantity'));
 
+  const discoveryToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  script(
+    tool('search_restaurants', { veg: true, max_price: 300 }),
+    tool('get_menu', { restaurant_id: safe.restaurant_id }),
+    tool('add_to_cart', { dish_id: safe.id }),
+    say('Here are matching dishes. Ask me to add one when you are ready.'),
+  );
+  const discoveryRequestStart = providerRequests.length;
+  const discovery = await chat(discoveryToken, 'Spicy vegetarian food under ₹300');
+  assert.equal(discovery.tool_trace[2].tool, 'add_to_cart');
+  assert.equal(discovery.tool_trace[2].ok, false);
+  assert.match(discovery.reply, /Here are matching dishes from the menus I checked:/);
+  assert.match(discovery.reply, /— ₹\d+/);
+  assert.match(discovery.reply, /which dish to add/i);
+  assert.equal((await call('GET', '/api/cart', discoveryToken)).body.items.length, 0);
+  assert.equal(countOrders(), 0);
+  assert.ok(!providerRequests.slice(discoveryRequestStart).some((request) =>
+    request.tools.some((entry: { function: { name: string } }) =>
+      ['add_to_cart', 'preview_order', 'place_order'].includes(entry.function.name))));
+  const searchOnlyToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  script(tool('search_restaurants', { veg: true, max_price: 300 }), say('Here are restaurants.'));
+  const searchOnly = await chat(searchOnlyToken, 'Spicy vegetarian food under ₹300');
+  assert.match(searchOnly.reply, /Here are matching dishes from the menus I checked:/);
+  assert.ok(searchOnly.tool_trace.some((entry: { tool: string; ok: boolean }) => entry.tool === 'get_menu' && entry.ok));
+  assert.equal((await call('GET', '/api/cart', searchOnlyToken)).body.items.length, 0);
+  script(tool('add_to_cart', { dish_id: safe.id }), say('Here are ideas.'));
+  const advice = await chat(searchOnlyToken, 'What should I order?');
+  assert.equal(advice.tool_trace[0].ok, false);
+  assert.equal((await call('GET', '/api/cart', searchOnlyToken)).body.items.length, 0);
+
   const tokenC = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
   const restaurantName = (db.prepare('SELECT name FROM restaurants WHERE id = ?').get(safe.restaurant_id) as { name: string }).name;
   const dishName = (db.prepare('SELECT name FROM dishes WHERE id = ?').get(safe.id) as { name: string }).name;
@@ -203,6 +233,17 @@ try {
   assert.equal((await call('POST', '/api/cart/items', tokenStale, { dish_id: safe.id })).status, 200);
   const staleReply = await chat(tokenStale, 'yes', stale.session_id);
   assert.match(staleReply.reply, /no longer valid/i);
+  assert.equal(countOrders(), beforeUnsafe);
+
+  const tokenChangedTopic = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  assert.equal((await call('POST', '/api/cart/items', tokenChangedTopic, { dish_id: safe.id })).status, 200);
+  script(tool('preview_order'), say('Preview shown.'));
+  const priorPreview = await chat(tokenChangedTopic, 'Preview my cart');
+  script(tool('search_restaurants', { veg: true }), say('Here are restaurants.'));
+  await chat(tokenChangedTopic, 'Find other restaurants', priorPreview.session_id);
+  script(say('Tell me which dish you want.'));
+  const afterTopicChange = await chat(tokenChangedTopic, 'yes', priorPreview.session_id);
+  assert.doesNotMatch(afterTopicChange.reply, /placed/i);
   assert.equal(countOrders(), beforeUnsafe);
 
   const tokenExpired = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
