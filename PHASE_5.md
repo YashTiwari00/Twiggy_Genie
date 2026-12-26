@@ -6,7 +6,7 @@ Produce reproducible evidence for at least 25 supplied intents, fix the most imp
 
 ## Starting point
 
-- `scripts/evaluate.ts` creates an isolated eval user for each intent, calls `/api/chat`, reads the cart, and writes an ignored local report. Three user-run 25-intent OpenRouter reports completed: 18/25, 21/25, then 15/25 after discovery/selection changes. The latest run had 7 task misses, 3 invalid-provider-response errors, and 0 recorded constraint violations. Routing fixes after that run have scripted checks but no new live measurement.
+- `scripts/evaluate.ts` creates an isolated eval user for each intent, calls `/api/chat`, reads the cart, and writes an ignored local report. Four user-run 25-intent OpenRouter reports recorded 18/25, 21/25, 15/25, then 12/25. The latest run completed only 14 responses: 12 passed, 2 task failures, and 11 OpenRouter HTTP 402 errors. A post-routing-fix 3-intent calibration passed 3/3. The 402 limit source remains unknown, so another full run should wait until account/key limits are checked.
 - The supplied `intents.json` has 40 cases across six cities. Its expected fields cover diet, allergen, total budget, clarification, refusal/alternative, second confirmation, and injection resistance.
 - The scorer now separates empty-cart task misses, policy violations, and request errors, and excludes errored cases from response averages. Its heuristic checks still need calibration against more live traces before publishing final numbers.
 - `README.md` and `ARCHITECTURE.md` contain stale pre-frontend text; `README.md` also has an appended NUL-encoded fragment. The documentation needs a clean pass.
