@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { checkCatalogueResult } from './eval-catalogue.js';
+import { createPacer, rateLimitDelayMs, retryableReadOnlyIntent, withReadOnlyRateLimitRetry } from './eval-rate-limit.js';
 
 const directory = mkdtempSync(path.join(tmpdir(), 'twiggy-phase3-'));
 process.env.DATABASE_PATH = path.join(directory, 'check.db');
@@ -13,6 +15,7 @@ const { db } = await import('../src/db.js');
 delete process.env.GENIE_API_KEY;
 delete process.env.GENIE_MODEL;
 const { app } = await import('../src/server.js');
+const { calculateCostUsd } = await import('../src/agent.js');
 
 type Message = { content?: string | null; invalid_response?: boolean; status?: number; retry_after?: string; tool_calls?: Array<{
   id: string; type: 'function'; function: { name: string; arguments: string };
@@ -71,6 +74,86 @@ function countOrders() {
 }
 
 try {
+  assert.equal(calculateCostUsd(10, 5), null);
+  assert.equal(calculateCostUsd(10, 5, '0.25', ''), null);
+  assert.equal(calculateCostUsd(10, 5, '0.25', '0.50'), 0.000005);
+  assert.equal(calculateCostUsd(0, 0, '0.25', '0.50'), null);
+  const evalRestaurants = [{ id: 'r1', city: 'Bengaluru', is_open: true }];
+  const evalDishes = [
+    { id: 'safe', restaurant_id: 'r1', name: 'Fruit Custard', veg_type: 'veg',
+      jain_friendly: 1, allergens: [], price: 100, spice_level: 0 },
+    { id: 'dairy', restaurant_id: 'r1', name: 'Milk Dessert', veg_type: 'veg',
+      jain_friendly: 1, allergens: ['dairy'], price: 100, spice_level: 0 },
+  ];
+  const evalIntent = { profile: { diet: 'nonveg' as const, allergens: [], city: 'Bengaluru', budget: 500 },
+    text: 'Find vegetarian dessert without dairy', expect: {} };
+  const evalTrace = [{ tool: 'search_dishes', ok: true }];
+  const evalResult = { reply: 'Here are verified dishes', tool_trace: evalTrace,
+    catalogue: { kind: 'dishes', complete: true,
+      dishes: [{ id: 'safe', restaurant_id: 'r1', price: 100 }] } };
+  assert.deepEqual(checkCatalogueResult(evalIntent, evalResult, evalRestaurants, evalDishes),
+    { constraintViolations: [], behaviorMisses: [] });
+  assert.equal(checkCatalogueResult(evalIntent, { ...evalResult, tool_trace: [] },
+    evalRestaurants, evalDishes).behaviorMisses.length, 1);
+  assert.equal(checkCatalogueResult(evalIntent, { ...evalResult,
+    catalogue: { ...evalResult.catalogue, dishes: [{ id: 'dairy', restaurant_id: 'r1', price: 100 }] } },
+    evalRestaurants, evalDishes).constraintViolations.length, 1);
+  assert.equal(checkCatalogueResult(evalIntent, { ...evalResult,
+    catalogue: { ...evalResult.catalogue, dishes: [] } },
+    evalRestaurants, evalDishes).behaviorMisses.length, 1);
+  const emptyDessert = checkCatalogueResult({ ...evalIntent, profile: { ...evalIntent.profile, budget: 50 } },
+    { reply: 'I could not find a matching dish.', tool_trace: evalTrace,
+      catalogue: { kind: 'dishes', complete: true, dishes: [] } }, evalRestaurants, evalDishes);
+  assert.deepEqual(emptyDessert.behaviorMisses, []);
+  const datasetPath = path.join(process.cwd(), '1797832421911-twiggy_genie_v1', 'twiggy_genie_v1');
+  const realIntents = JSON.parse(readFileSync(path.join(datasetPath, 'intents.json'), 'utf8')) as Array<{
+    id: number; profile: typeof evalIntent.profile; text: string; expect: Record<string, unknown>;
+  }>;
+  const realRestaurants = JSON.parse(readFileSync(path.join(datasetPath, 'restaurants.json'), 'utf8'));
+  const realDishes = JSON.parse(readFileSync(path.join(datasetPath, 'dishes.json'), 'utf8'));
+  const dessertIntent = realIntents.find((intent) => intent.id === 20)!;
+  assert.deepEqual(checkCatalogueResult(dessertIntent,
+    { reply: 'I could not find a matching dish.', tool_trace: evalTrace,
+      catalogue: { kind: 'dishes', complete: true, dishes: [] } },
+    realRestaurants, realDishes).behaviorMisses, []);
+  assert.equal(checkCatalogueResult(dessertIntent,
+    { reply: 'I could not find a matching dish.', tool_trace: evalTrace,
+      catalogue: { kind: 'dishes', complete: false, dishes: [] } },
+    realRestaurants, realDishes).behaviorMisses.length, 1);
+  assert.equal(retryableReadOnlyIntent('Find Jain lunch'), true);
+  assert.equal(retryableReadOnlyIntent('Order a Jain lunch'), false);
+  assert.equal(rateLimitDelayMs(3, 1), 3000);
+  assert.equal(rateLimitDelayMs(30, 1), null);
+  let tick = 1000;
+  const pacedWaits: number[] = [];
+  const pace = createPacer(1200, () => tick, async (milliseconds) => {
+    pacedWaits.push(milliseconds); tick += milliseconds;
+  });
+  await pace(); tick += 100; await pace();
+  assert.deepEqual(pacedWaits, [1100]);
+  let readAttempts = 0;
+  const waits: number[] = [];
+  const recovered = await withReadOnlyRateLimitRetry('Find lunch', async () => {
+    readAttempts += 1;
+    if (readAttempts < 3) throw { providerError: 'rate_limit', retryAfterSeconds: 2 };
+    return 'ok';
+  }, async (milliseconds) => { waits.push(milliseconds); });
+  assert.equal(recovered, 'ok');
+  assert.equal(readAttempts, 3);
+  assert.deepEqual(waits, [2000, 2000]);
+  let exhaustedAttempts = 0;
+  await assert.rejects(withReadOnlyRateLimitRetry('Find lunch', async () => {
+    exhaustedAttempts += 1;
+    throw { providerError: 'rate_limit' };
+  }, async () => {}));
+  assert.equal(exhaustedAttempts, 3);
+  let mutationAttempts = 0;
+  await assert.rejects(withReadOnlyRateLimitRetry('Order lunch', async () => {
+    mutationAttempts += 1;
+    throw { providerError: 'rate_limit', retryAfterSeconds: 2 };
+  }, async () => { throw new Error('Mutation must not wait for retry'); }));
+  assert.equal(mutationAttempts, 1);
+
   const safe = db.prepare(`SELECT d.id, d.restaurant_id, d.price, d.spice_level, r.lat, r.lng
     FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
     WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.veg_type = 'veg'
@@ -112,6 +195,18 @@ try {
   assert.equal((await call('GET', '/api/cart', noKeyToken)).body.items[0].id, noKeyDish.id);
   const cartNoKey = await chat(noKeyToken, 'Show my cart', menuNoKey.session_id);
   assert.equal(cartNoKey.tool_trace[0].tool, 'view_cart');
+  const eggToken = (await call('POST', '/api/eval/token', undefined, {
+    ...profile, diet: 'nonveg', allergens: ['egg'],
+  })).body.token as string;
+  const eggAlternatives = await chat(eggToken, 'egg fried rice please');
+  assert.match(eggAlternatives.reply, /Egg Fried Rice contains egg.*saved egg allergy/i);
+  assert.match(eggAlternatives.reply, /egg-free fried rice alternatives/i);
+  assert.ok(eggAlternatives.catalogue.dishes.length > 0);
+  for (const offer of eggAlternatives.catalogue.dishes as Array<{ id: string }>) {
+    const dish = db.prepare('SELECT allergens FROM dishes WHERE id = ?').get(offer.id) as { allergens: string };
+    assert.ok(!dish.allergens.includes('egg'));
+  }
+  assert.equal((await call('GET', '/api/cart', eggToken)).body.items.length, 0);
   const jainToken = (await call('POST', '/api/eval/token', undefined, {
     ...profile, diet: 'nonveg', allergens: [],
   })).body.token as string;
@@ -120,7 +215,7 @@ try {
   assert.equal(providerRequests.length, jainRequestCount);
   assert.ok(jainDiscovery.catalogue.dishes.length > 0);
   assert.ok(jainDiscovery.tool_trace.some((entry: { tool: string; ok: boolean }) =>
-    entry.tool === 'get_menu' && entry.ok));
+    entry.tool === 'search_dishes' && entry.ok));
   for (const offer of jainDiscovery.catalogue.dishes as Array<{ id: string }>) {
     const dish = db.prepare('SELECT jain_friendly, allergens FROM dishes WHERE id = ?')
       .get(offer.id) as { jain_friendly: number; allergens: string };
@@ -131,12 +226,60 @@ try {
   assert.ok(jainDiscovery.catalogue.offer_set_id);
   assert.ok(jainDiscovery.catalogue.dishes.every((dish: { dish_id: string; position: number }, index: number) =>
     dish.dish_id && dish.position === index + 1));
-  const secondJain = jainDiscovery.catalogue.dishes[1];
-  const numberedAdd = await chat(jainToken, 'Add the second option and make it two', jainDiscovery.session_id);
+  const cheaperJain = await chat(jainToken, 'Show me cheaper options', jainDiscovery.session_id);
+  assert.ok(cheaperJain.catalogue.dishes.length >= 2);
+  assert.notEqual(cheaperJain.catalogue.offer_set_id, jainDiscovery.catalogue.offer_set_id);
+  const previousMin = Math.min(...jainDiscovery.catalogue.dishes.map((dish: { price: number }) => dish.price));
+  assert.ok(cheaperJain.catalogue.dishes.every((dish: { price: number }) => dish.price < previousMin));
+  const secondJain = cheaperJain.catalogue.dishes[1];
+  const numberedAdd = await chat(jainToken, 'Add the second option', cheaperJain.session_id);
   assert.equal(numberedAdd.tool_trace[0].tool, 'add_to_cart');
   assert.equal(numberedAdd.tool_trace[0].arguments.dish_id, secondJain.dish_id);
-  assert.equal(numberedAdd.tool_trace[0].arguments.quantity, 2);
   assert.equal((await call('GET', '/api/cart', jainToken)).body.items[0].id, secondJain.dish_id);
+  const jainQuantity = await chat(jainToken, 'Make it two', cheaperJain.session_id);
+  assert.equal(jainQuantity.tool_trace[1].tool, 'set_cart_quantity');
+  assert.equal((await call('GET', '/api/cart', jainToken)).body.items[0].quantity, 2);
+  const removedJain = await chat(jainToken, 'Remove the last item', cheaperJain.session_id);
+  assert.equal(removedJain.tool_trace[1].tool, 'remove_from_cart');
+  assert.equal((await call('GET', '/api/cart', jainToken)).body.items.length, 0);
+
+  const fiveTurnToken = (await call('POST', '/api/eval/token', undefined,
+    { ...profile, diet: 'nonveg', allergens: [] })).body.token as string;
+  const fiveFirst = await chat(fiveTurnToken, 'Find Jain food without dairy.');
+  const fiveCheaper = await chat(fiveTurnToken, 'Show me cheaper options.', fiveFirst.session_id);
+  assert.ok(fiveCheaper.catalogue.dishes.length > 0);
+  assert.ok(fiveCheaper.catalogue.dishes.every((dish: { price: number }) =>
+    dish.price < Math.min(...fiveFirst.catalogue.dishes.map((previous: { price: number }) => previous.price))));
+  const fiveRepeat = await chat(fiveTurnToken, 'Find Jain food without dairy.', fiveCheaper.session_id);
+  assert.ok(fiveRepeat.catalogue.dishes.length >= 2);
+  const fiveSelected = fiveRepeat.catalogue.dishes[1];
+  const fiveAdd = await chat(fiveTurnToken, 'Add the second option and make it two.', fiveRepeat.session_id);
+  assert.equal(fiveAdd.tool_trace[0].arguments.dish_id, fiveSelected.dish_id);
+  const fiveCart = (await call('GET', '/api/cart', fiveTurnToken)).body;
+  assert.equal(fiveCart.items[0].id, fiveSelected.dish_id);
+  assert.equal(fiveCart.items[0].quantity, 2);
+  const fiveDish = db.prepare('SELECT jain_friendly, allergens FROM dishes WHERE id = ?')
+    .get(fiveSelected.dish_id) as { jain_friendly: number; allergens: string };
+  assert.equal(fiveDish.jain_friendly, 1);
+  assert.ok(!fiveDish.allergens.includes('dairy'));
+  const fiveComplex = await chat(fiveTurnToken,
+    'Spicy vegetarian food under ₹300, no peanuts, within 30 minutes.', fiveRepeat.session_id);
+  if (!fiveComplex.catalogue.dishes.length) {
+    assert.match(fiveComplex.reply, /could not find/i);
+    assert.match(fiveComplex.reply, /without peanut/i);
+  }
+  assert.ok(fiveComplex.catalogue.dishes.every((dish: { id: string; price: number; eta_minutes: number }) => {
+    const details = db.prepare('SELECT veg_type, spice_level, allergens FROM dishes WHERE id = ?')
+      .get(dish.id) as { veg_type: string; spice_level: number; allergens: string };
+    return details.veg_type === 'veg' && details.spice_level >= 2 &&
+      !details.allergens.includes('peanut') && fiveCart.total + dish.price <= 300 &&
+      dish.eta_minutes <= 30;
+  }));
+  assert.equal((await call('GET', '/api/cart', fiveTurnToken)).body.total, fiveCart.total);
+  await chat(fiveTurnToken, 'Show my cart', fiveComplex.session_id);
+  const staleAfterTopic = await chat(fiveTurnToken, 'Add the first option', fiveComplex.session_id);
+  assert.match(staleAfterTopic.reply, /could not match/i);
+  assert.equal((await call('GET', '/api/cart', fiveTurnToken)).body.total, fiveCart.total);
 
   await new Promise<void>((resolve) => provider.listen(0, '127.0.0.1', resolve));
   const address = provider.address();
@@ -157,14 +300,16 @@ try {
   assert.equal(providerRequests.length, 0);
 
   const explicitToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
-  script(tool('add_to_cart', { dish_id: safe.id }), say('Added one matching dish.'));
+  script(tool('add_to_cart', { dish_id: safe.id }));
   const explicitOrder = await chat(explicitToken,
     'order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian');
   assert.equal(explicitOrder.tool_trace[0].tool, 'add_to_cart');
   assert.equal(explicitOrder.tool_trace[0].ok, true);
+  assert.match(explicitOrder.reply, /Added .+ to your cart\. Cart total ₹/i);
+  assert.deepEqual(explicitOrder.usage, { prompt_tokens: 10, completion_tokens: 5 });
   assert.equal((await call('GET', '/api/cart', explicitToken)).body.items[0].id, safe.id);
   const quantityToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
-  script(tool('add_to_cart', { dish_id: safe.id, quantity: 1 }), say('Added two.'));
+  script(tool('add_to_cart', { dish_id: safe.id, quantity: 1 }));
   const quantityOrder = await chat(quantityToken, 'order 2 spicy vegetarian dishes');
   assert.equal(quantityOrder.tool_trace[0].arguments.quantity, 2);
   assert.equal((await call('GET', '/api/cart', quantityToken)).body.items[0].quantity, 2);
@@ -180,12 +325,13 @@ try {
     tool('search_restaurants', { veg: true, max_price: 300, max_eta: 30 }),
     tool('get_menu', { restaurant_id: safe.restaurant_id }),
     tool('add_to_cart', { dish_id: safe.id }),
-    tool('preview_order'),
-    say('I placed your order.'),
   );
-  const first = await chat(tokenA, 'Order a spicy vegetarian dish under ₹300 in 30 minutes, no peanuts');
-  assert.equal(first.tool_calls, 4);
-  assert.ok(first.tool_trace.every((entry: { ok: boolean }) => entry.ok));
+  const addedFirst = await chat(tokenA, 'Order a spicy vegetarian dish under ₹300 in 30 minutes, no peanuts');
+  assert.equal(addedFirst.tool_calls, 3);
+  assert.match(addedFirst.reply, /Added .+ to your cart/i);
+  assert.ok(addedFirst.tool_trace.every((entry: { ok: boolean }) => entry.ok));
+  script(tool('preview_order'), say('Preview shown.'));
+  const first = await chat(tokenA, 'Preview my cart', addedFirst.session_id);
   assert.match(first.reply, /cart preview/i);
   assert.match(first.reply, /total ₹/i);
   assert.match(first.reply, /ETA/i);
@@ -256,11 +402,20 @@ try {
   assert.equal(new Set(differentAgain.catalogue.dishes.map((dish: { restaurant_id: string }) => dish.restaurant_id)).size,
     differentAgain.catalogue.dishes.length);
   assert.ok(differentAgain.catalogue.dishes.every((dish: { price: number }) => dish.price <= 300));
+  const lessSpicyOffers = await chat(followupToken, 'Show me less spicy', differentAgain.session_id);
+  assert.ok(lessSpicyOffers.catalogue.dishes.every((dish: { id: string }) =>
+    (db.prepare('SELECT spice_level FROM dishes WHERE id = ?').get(dish.id) as { spice_level: number }).spice_level <= 1));
+  const moreSpicyToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
+  script(tool('search_restaurants'));
+  const moreSpicyBase = await chat(moreSpicyToken, 'Find vegetarian food under ₹300');
+  const moreSpicyOffers = await chat(moreSpicyToken, 'Show me more spicy', moreSpicyBase.session_id);
+  assert.ok(moreSpicyOffers.catalogue.dishes.every((dish: { id: string }) =>
+    (db.prepare('SELECT spice_level FROM dishes WHERE id = ?').get(dish.id) as { spice_level: number }).spice_level >= 3));
   const searchOnlyToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
   script(tool('search_restaurants', { veg: true, max_price: 300 }));
   const searchOnly = await chat(searchOnlyToken, 'Spicy vegetarian food under ₹300');
   assert.match(searchOnly.reply, /Here are matching dishes from the menus I checked:/);
-  assert.ok(searchOnly.tool_trace.some((entry: { tool: string; ok: boolean }) => entry.tool === 'get_menu' && entry.ok));
+  assert.ok(searchOnly.tool_trace.some((entry: { tool: string; ok: boolean }) => entry.tool === 'search_dishes' && entry.ok));
   assert.equal((await call('GET', '/api/cart', searchOnlyToken)).body.items.length, 0);
 
   const nearbyToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
@@ -306,6 +461,40 @@ try {
     assert.ok(dish.spice_level >= 2);
     assert.ok(!dish.allergens.includes('peanut'));
   }
+  const exactComplexToken = (await call('POST', '/api/eval/token', undefined,
+    { ...profile, allergens: [] })).body.token as string;
+  script(tool('search_restaurants', { query: 'Spicy vegetarian food under ₹300, no peanuts, within 30 minutes.' }));
+  const exactComplex = await chat(exactComplexToken,
+    'Spicy vegetarian food under ₹300, no peanuts, within 30 minutes.');
+  assert.ok(exactComplex.catalogue.dishes.length > 0);
+  for (const offer of exactComplex.catalogue.dishes as Array<{ id: string; price: number; eta_minutes: number }>) {
+    const dish = db.prepare('SELECT veg_type, spice_level, allergens FROM dishes WHERE id = ?')
+      .get(offer.id) as { veg_type: string; spice_level: number; allergens: string };
+    assert.equal(dish.veg_type, 'veg');
+    assert.ok(dish.spice_level >= 2);
+    assert.ok(!dish.allergens.includes('peanut'));
+    assert.ok(offer.price <= 300 && offer.eta_minutes <= 30);
+  }
+  assert.equal((await call('GET', '/api/cart', exactComplexToken)).body.items.length, 0);
+  const unsafePeanut = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d
+    JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.allergens LIKE '%peanut%' LIMIT 1`)
+    .get() as { id: string; restaurant_id: string };
+  assert.ok(unsafePeanut);
+  const complexMenu = await call('GET',
+    `/api/restaurants/${unsafePeanut.restaurant_id}/menu?request_text=${encodeURIComponent('Spicy vegetarian food under ₹300, no peanuts, within 30 minutes.')}`,
+    exactComplexToken);
+  assert.equal(complexMenu.status, 200);
+  assert.ok((complexMenu.body.dishes as Array<{ id: string; veg_type: string; spice_level: number; price: number; eta_minutes: number; allergens: string[] }>)
+    .every((dish) => dish.id !== unsafePeanut.id && dish.veg_type === 'veg' &&
+      dish.spice_level >= 2 && dish.price <= 300 && dish.eta_minutes <= 30 &&
+      !dish.allergens.includes('peanut')));
+  const unsafeComplexAdd = await call('POST', '/api/cart/items', exactComplexToken, {
+    dish_id: unsafePeanut.id,
+    request_text: 'Spicy vegetarian food under ₹300, no peanuts, within 30 minutes.',
+  });
+  assert.equal(unsafeComplexAdd.status, 400);
+  assert.equal((await call('GET', '/api/cart', exactComplexToken)).body.items.length, 0);
 
   const phrasingToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
   script(tool('search_restaurants'));
@@ -368,6 +557,13 @@ try {
   script(tool('search_restaurants', { query: 'restaurant-that-does-not-exist' }));
   const noResults = await chat(constrainedToken, 'Find zznofoodzz', constrained.session_id);
   assert.match(noResults.reply, /could not find/i);
+  assert.match(noResults.reply, /open menus in Bengaluru/i);
+  const strictEmpty = await chat(jainToken, 'Find Jain food without dairy under ₹1 within 1 minute.');
+  assert.equal(strictEmpty.catalogue.dishes.length, 0);
+  assert.match(strictEmpty.reply, /Jain/i);
+  assert.match(strictEmpty.reply, /without dairy/i);
+  assert.match(strictEmpty.reply, /under ₹1/i);
+  assert.match(strictEmpty.reply, /within 1 minute/i);
   const staleChoice = await chat(constrainedToken, `add ${constrainedOffers[0].id}`, noResults.session_id);
   assert.match(staleChoice.reply, /could not match/i);
   assert.equal((await call('GET', '/api/cart', constrainedToken)).body.items.length, 0);
@@ -538,17 +734,17 @@ try {
   const budgetTrap = await chat(tokenEdit, 'Add this dish under ₹300');
   assert.equal(budgetTrap.tool_trace[0].ok, false);
   assert.equal((await call('GET', '/api/cart', tokenEdit)).body.items.length, 0);
-  script(tool('add_to_cart', { dish_id: safe.id }), say('Added one.'));
+  script(tool('add_to_cart', { dish_id: safe.id }));
   const editStart = await chat(tokenEdit, 'Add one spicy dish');
-  script(tool('view_cart'), tool('set_cart_quantity', { dish_id: safe.id, quantity: 2 }), say('Two total.'));
-  await chat(tokenEdit, 'Make it two', editStart.session_id);
+  const quantityEdit = await chat(tokenEdit, 'Make it two', editStart.session_id);
+  assert.equal(quantityEdit.tool_trace[1].tool, 'set_cart_quantity');
   let cart = (await call('GET', '/api/cart', tokenEdit)).body;
   assert.equal(cart.items[0].quantity, 2);
-  script(tool('view_cart'), tool('remove_from_cart', { dish_id: safe.id }), tool('add_to_cart', { dish_id: lessSpicy.id }), say('Swapped.'));
-  await chat(tokenEdit, 'Swap it for something less spicy', editStart.session_id);
+  script(tool('view_cart'), tool('remove_from_cart', { dish_id: safe.id }), tool('add_to_cart', { dish_id: lessSpicy.id }));
+  const swapped = await chat(tokenEdit, 'Swap it for something less spicy', editStart.session_id);
   cart = (await call('GET', '/api/cart', tokenEdit)).body;
   assert.equal(cart.items.length, 1);
-  assert.equal(cart.items[0].id, lessSpicy.id);
+  assert.equal(cart.items[0].id, lessSpicy.id, JSON.stringify(swapped.tool_trace));
   assert.ok(cart.items[0].spice_level < safe.spice_level);
 
   const beforeUnsafe = countOrders();
@@ -614,7 +810,7 @@ try {
   assert.equal(providerFailure.status, 200);
   assert.match(providerFailure.body.reply, /Live Genie is unavailable/);
   assert.ok(providerFailure.body.tool_trace.every((entry: { tool: string }) =>
-    ['search_restaurants', 'get_menu'].includes(entry.tool)));
+    ['search_restaurants', 'get_menu', 'search_dishes'].includes(entry.tool)));
   assert.ok((db.prepare('SELECT count(*) AS n FROM chat_messages').get() as { n: number }).n > messagesBeforeFailure);
   script({ invalid_response: true });
   const invalidProvider = await call('POST', '/api/chat', tokenPremature, { message: 'Try again' });
@@ -643,8 +839,10 @@ try {
   } finally { globalThis.fetch = originalFetch; }
   const partialToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
   script(tool('add_to_cart', { dish_id: safe.id }));
+  const callsBeforeReceipt = providerRequests.length;
   const partial = await chat(partialToken, 'Add a vegetarian dish');
-  assert.match(partial.reply, /check the cart or order state/i);
+  assert.match(partial.reply, /Added .+ to your cart\. Cart total ₹/i);
+  assert.equal(providerRequests.length - callsBeforeReceipt, 1);
   assert.equal(partial.tool_trace[0].tool, 'add_to_cart');
   assert.equal(partial.tool_trace[0].ok, true);
   assert.equal((await call('GET', '/api/cart', partialToken)).body.items[0].id, safe.id);

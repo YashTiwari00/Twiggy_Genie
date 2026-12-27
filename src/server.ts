@@ -11,6 +11,7 @@ import {
   login,
   placeOrder,
   previewOrder,
+  requestDishFilters,
   requestedAllergens,
   requestsVegetarian,
   removeFromCart,
@@ -183,8 +184,13 @@ app.get<{ Params: { id: string } }>(
     if (!user) return reply;
     try {
       const parsed = z.object({ request_text: z.string().max(2000).optional() }).parse(request.query);
+      const filters = requestDishFilters(parsed.request_text ?? '');
+      const cart = viewCart(user);
+      const budget = Math.min(user.budget, cart.budget_limit, filters.max_total ?? user.budget) - cart.total;
       return { dishes: getSafeMenu(user, request.params.id,
-        requestedAllergens(parsed.request_text ?? ''), requestsVegetarian(parsed.request_text ?? '')) };
+        filters.excluded_allergens, filters.veg_only, filters)
+        .filter((dish) => dish.price <= budget &&
+          (filters.max_eta === undefined || Math.max(cart.eta_minutes, dish.eta_minutes) <= filters.max_eta)) };
     } catch (error) {
       return sendError(reply, error, 404);
     }
@@ -202,14 +208,18 @@ app.post('/api/cart/items', async (request, reply) => {
   const parsed = cartItemSchema.safeParse(request.body);
   if (!parsed.success) return sendError(reply, parsed.error.flatten());
   try {
+    const filters = requestDishFilters(parsed.data.request_text ?? '');
     return addToCart(
       user,
       parsed.data.dish_id,
       parsed.data.quantity,
-      parsed.data.max_total,
-      parsed.data.max_eta,
-      requestedAllergens(parsed.data.request_text ?? ''),
-      requestsVegetarian(parsed.data.request_text ?? ''),
+      parsed.data.max_total === undefined && filters.max_total === undefined ? undefined :
+        Math.min(parsed.data.max_total ?? Number.POSITIVE_INFINITY, filters.max_total ?? Number.POSITIVE_INFINITY),
+      parsed.data.max_eta === undefined && filters.max_eta === undefined ? undefined :
+        Math.min(parsed.data.max_eta ?? Number.POSITIVE_INFINITY, filters.max_eta ?? Number.POSITIVE_INFINITY),
+      filters.excluded_allergens,
+      filters.veg_only,
+      filters,
     );
   } catch (error) {
     return sendError(reply, error);

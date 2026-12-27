@@ -120,6 +120,38 @@ export function requestsVegetarian(message: string) {
   return /\b(?:veg|vegetarian)\b/i.test(message) && !/\bnon[ -]?veg(?:etarian)?\b/i.test(message);
 }
 
+export type RequestDishFilters = {
+  excluded_allergens?: string[]; veg_only?: boolean; jain_only?: boolean;
+  min_spice?: number; max_spice?: number;
+};
+
+export function requestDishFilters(message: string): RequestDishFilters & {
+  max_total?: number; max_eta?: number;
+} {
+  const budget = message.match(/\b(?:under|below|within|up to|max(?:imum)?)\s*(?:₹|rs\.?\s*)?(\d+(?:\.\d{1,2})?)\b(?!\s*(?:minutes?|mins?)\b)/i);
+  const eta = message.match(/\b(?:arriv(?:e|es)|deliver(?:ed|y)?|within|in|under|less than)\s+(?:in\s+)?(\d+)\s*(?:minutes?|mins?)\b/i);
+  return {
+    excluded_allergens: requestedAllergens(message),
+    veg_only: requestsVegetarian(message),
+    jain_only: /\bjain\b/i.test(message),
+    ...(/\bmild\b/i.test(message) ? { max_spice: 1 } :
+      /\bspicy\b/i.test(message) ? { min_spice: 2 } : {}),
+    ...(budget ? { max_total: Number(budget[1]) } : {}),
+    ...(eta ? { max_eta: Number(eta[1]) } : {}),
+  };
+}
+
+export function checkRequestDish(dish: Dish, filters: RequestDishFilters = {}) {
+  if (filters.veg_only && dish.veg_type !== 'veg') throw new Error('This dish is not vegetarian as requested.');
+  if (filters.jain_only && !dish.jain_friendly) throw new Error('This dish is not Jain-friendly as requested.');
+  if (filters.min_spice !== undefined && dish.spice_level < filters.min_spice) {
+    throw new Error('This dish is not spicy enough for your request.');
+  }
+  if (filters.max_spice !== undefined && dish.spice_level > filters.max_spice) {
+    throw new Error('This dish is spicier than requested.');
+  }
+}
+
 type OrderRow = {
   id: string;
   user_id: string;
@@ -272,7 +304,7 @@ export function getMenu(restaurantId: string): Dish[] {
   ).map(parseDish);
 }
 
-export function getSafeMenu(user: AuthenticatedProfile, restaurantId: string, excludedAllergens: string[] = [], vegOnly = false): Array<Dish & {
+export function getSafeMenu(user: AuthenticatedProfile, restaurantId: string, excludedAllergens: string[] = [], vegOnly = false, requestFilters: RequestDishFilters = {}): Array<Dish & {
   eta_minutes: number; restaurant_name: string; restaurant_cuisine: string;
 }> {
   canonicalAllergens([...user.allergens, ...excludedAllergens]);
@@ -286,7 +318,8 @@ export function getSafeMenu(user: AuthenticatedProfile, restaurantId: string, ex
   return getMenu(restaurantId).filter((dish) => {
     try {
       checkDish(user, dish, excludedAllergens);
-      return !vegOnly || dish.veg_type === 'veg';
+      checkRequestDish(dish, { ...requestFilters, veg_only: vegOnly || requestFilters.veg_only });
+      return true;
     } catch {
       return false;
     }
@@ -407,6 +440,48 @@ export function searchRestaurants(
   });
 }
 
+export function discoverDishes(user: AuthenticatedProfile, filters: {
+  excluded_allergens?: string[];
+  veg_only?: boolean;
+  jain_only?: boolean;
+  max_price?: number;
+  max_eta?: number;
+  min_spice?: number;
+  max_spice?: number;
+} = {}) {
+  canonicalAllergens([...user.allergens, ...(filters.excluded_allergens ?? [])]);
+  type CatalogueRow = DishRow & {
+    restaurant_name: string; restaurant_cuisine: string;
+    restaurant_lat: number; restaurant_lng: number;
+  };
+  // One bounded read covers the seeded city catalogue. The extra row signals
+  // incomplete coverage if a larger catalogue is loaded in the future.
+  const source = rows<CatalogueRow>(`SELECT d.*, r.name AS restaurant_name,
+      r.cuisine AS restaurant_cuisine, r.lat AS restaurant_lat, r.lng AS restaurant_lng
+    FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = ? AND r.is_open = 1
+    ORDER BY r.rating DESC, d.rating DESC, d.id
+    LIMIT 3001`, user.city);
+  const complete = source.length <= 3000;
+  const dishes = source.slice(0, 3000).flatMap((record) => {
+    const dish = parseDish(record);
+    try { checkDish(user, dish, filters.excluded_allergens); }
+    catch { return []; }
+    if (filters.veg_only && dish.veg_type !== 'veg') return [];
+    if (filters.jain_only && !dish.jain_friendly) return [];
+    if (filters.min_spice !== undefined && dish.spice_level < filters.min_spice) return [];
+    if (filters.max_spice !== undefined && dish.spice_level > filters.max_spice) return [];
+    if (filters.max_price !== undefined && dish.price > filters.max_price) return [];
+    const eta_minutes = estimatedDishEta(user, dish.prep_minutes,
+      record.restaurant_lat, record.restaurant_lng);
+    if (filters.max_eta !== undefined && eta_minutes > filters.max_eta) return [];
+    return [{ ...dish, eta_minutes, restaurant_name: record.restaurant_name,
+      restaurant_cuisine: record.restaurant_cuisine }];
+  });
+  return { dishes, complete, checked_restaurants: new Set(source.slice(0, 3000)
+    .map((record) => record.restaurant_id)).size };
+}
+
 export function addToCart(
   user: AuthenticatedProfile,
   dishId: string,
@@ -415,13 +490,14 @@ export function addToCart(
   maxEta?: number,
   excludedAllergens: string[] = [],
   vegOnly = false,
+  requestFilters: RequestDishFilters = {},
 ) {
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
     throw new Error('Quantity must be between 1 and 20.');
   }
 
   const dish = getSafeDish(user, dishId, excludedAllergens);
-  if (vegOnly && dish.veg_type !== 'veg') throw new Error('This dish is not vegetarian as requested.');
+  checkRequestDish(dish, { ...requestFilters, veg_only: vegOnly || requestFilters.veg_only });
 
   if (maxEta !== undefined) {
     if (!Number.isFinite(maxEta) || maxEta <= 0) {
@@ -506,15 +582,16 @@ export function setCartQuantity(
   maxEta?: number,
   excludedAllergens: string[] = [],
   vegOnly = false,
+  requestFilters: RequestDishFilters = {},
 ) {
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > 20) {
     throw new Error('Quantity must be between 0 and 20.');
   }
   const existing = viewCart(user).items.find((item) => item.id === dishId);
   if (quantity === 0) return removeFromCart(user, dishId);
-  if (!existing) return addToCart(user, dishId, quantity, maxTotal, maxEta, excludedAllergens, vegOnly);
+  if (!existing) return addToCart(user, dishId, quantity, maxTotal, maxEta, excludedAllergens, vegOnly, requestFilters);
   if (quantity > existing.quantity) {
-    return addToCart(user, dishId, quantity - existing.quantity, maxTotal, maxEta, excludedAllergens, vegOnly);
+    return addToCart(user, dishId, quantity - existing.quantity, maxTotal, maxEta, excludedAllergens, vegOnly, requestFilters);
   }
   if (maxTotal !== undefined && viewCart(user).total - existing.price * (existing.quantity - quantity) > maxTotal) {
     throw new Error(`This would exceed your requested cart budget of ₹${maxTotal}.`);

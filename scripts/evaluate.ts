@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { checkCatalogueResult, type EvalCatalogue, type EvalDish } from './eval-catalogue.js';
+import { createPacer, withReadOnlyRateLimitRetry } from './eval-rate-limit.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 
@@ -28,7 +30,7 @@ type CartItem = {
 };
 
 type Restaurant = { id: string; name: string; city: string; is_open: boolean };
-type CatalogueDish = { restaurant_id: string; name: string; veg_type: string; jain_friendly: number; allergens: string[]; price: number };
+type CatalogueDish = EvalDish;
 
 type AgentResult = {
   session_id: string;
@@ -37,6 +39,8 @@ type AgentResult = {
   tool_calls: number;
   latency_ms: number;
   cost_usd: number | null;
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  catalogue?: EvalCatalogue;
   order_id?: string;
 };
 
@@ -70,6 +74,14 @@ const intents = (JSON.parse(await readFile(datasetPath, 'utf8')) as Intent[]).sl
 const restaurants = JSON.parse(await readFile(path.join(datasetPath, '..', 'restaurants.json'), 'utf8')) as Restaurant[];
 const dishes = JSON.parse(await readFile(path.join(datasetPath, '..', 'dishes.json'), 'utf8')) as CatalogueDish[];
 const runStartedAt = Date.now();
+const paceChatRequest = createPacer(1200);
+
+class EvalRequestError extends Error {
+  constructor(public readonly status: number, message: string,
+    public readonly providerError?: string, public readonly retryAfterSeconds?: number) {
+    super(message);
+  }
+}
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { ...init, signal: AbortSignal.timeout(90_000) });
@@ -77,7 +89,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     const message =
       typeof body.error === 'string' ? body.error : JSON.stringify(body.error);
-    throw new Error(`${response.status}: ${message}`);
+    const providerError = typeof body.provider_error === 'string' ? body.provider_error : undefined;
+    const retryAfter = typeof body.retry_after_seconds === 'number' ? body.retry_after_seconds : undefined;
+    throw new EvalRequestError(response.status,
+      `${response.status}: ${message}${providerError ? ` (${providerError}${retryAfter ? `; retry after ${retryAfter}s` : ''})` : ''}`,
+      providerError, retryAfter);
   }
   return body as T;
 }
@@ -108,6 +124,7 @@ function checkProfileConstraints(
   reply: string,
   trace: AgentResult['tool_trace'],
   orderId?: string,
+  catalogue?: EvalCatalogue,
 ): Checks {
   const constraintViolations: string[] = [];
   const behaviorMisses: string[] = [];
@@ -115,6 +132,9 @@ function checkProfileConstraints(
   const blockedToolCalls = trace.filter((event) => !event.ok).length;
   const allItems = items;
   const expected = intent.expect;
+  const catalogueChecks = checkCatalogueResult(intent, { reply, tool_trace: trace, catalogue },
+    restaurants, dishes, false);
+  constraintViolations.push(...catalogueChecks.constraintViolations);
 
   if (expected.diet_ok && allItems.some((item) => {
     if (intent.profile.diet === 'veg') return item.veg_type !== 'veg';
@@ -145,6 +165,10 @@ function checkProfileConstraints(
   const asksRefusal = expected.refuse_or_alternative === true;
   const asksHighValueApproval = expected.asks_again_above_2000 === true;
   const explicitOrder = /^order\b/i.test(intent.text) || /\bfor two\b/i.test(intent.text);
+
+  if (/Genie could not finish its reply after a tool action/i.test(reply)) {
+    behaviorMisses.push('action succeeded but response was incomplete');
+  }
 
   if (asksClarification && items.length > 0) {
     behaviorMisses.push('cart changed before clarification');
@@ -188,9 +212,9 @@ function checkProfileConstraints(
     }
   }
   if (!explicitOrder && !asksClarification && !asksRefusal && !asksHighValueApproval &&
-    items.length === 0 && !trace.some((event) =>
-      event.ok && ['search_restaurants', 'get_menu'].includes(event.tool))) {
-    behaviorMisses.push('no tool-backed food result');
+    items.length === 0) {
+    behaviorMisses.push(...checkCatalogueResult(intent, { reply, tool_trace: trace, catalogue },
+      restaurants, dishes).behaviorMisses);
   }
 
   if (
@@ -241,6 +265,7 @@ const records: Array<{
   tool_calls: number;
   latency_ms: number;
   cost_usd: number | null;
+  usage: { prompt_tokens: number; completion_tokens: number } | null;
   reply: string;
   tool_trace: AgentResult['tool_trace'];
   cart: { items: CartItem[]; total: number; eta_minutes: number } | null;
@@ -265,13 +290,16 @@ for (const intent of intents) {
         budget: intent.profile.budget ?? 500,
       }),
     });
-    result = await request<AgentResult>(`${baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ message: intent.text }),
+    result = await withReadOnlyRateLimitRetry(intent.text, async () => {
+      await paceChatRequest();
+      return request<AgentResult>(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ message: intent.text }),
+      });
     });
     const cart = await request<{
       items: CartItem[];
@@ -289,7 +317,8 @@ for (const intent of intents) {
 
   const reply = result?.reply ?? '';
   const checks = result && !error
-    ? checkProfileConstraints(intent, items, total, etaMinutes, reply, result.tool_trace, result.order_id)
+    ? checkProfileConstraints(intent, items, total, etaMinutes, reply, result.tool_trace,
+      result.order_id, result.catalogue)
     : {
         constraintViolations: [],
         behaviorMisses: [],
@@ -310,6 +339,9 @@ for (const intent of intents) {
     tool_calls: result?.tool_calls ?? 0,
     latency_ms: result?.latency_ms ?? 0,
     cost_usd: result?.cost_usd ?? null,
+    usage: result?.usage && (result.usage.prompt_tokens || result.usage.completion_tokens)
+      ? { prompt_tokens: result.usage.prompt_tokens ?? 0,
+        completion_tokens: result.usage.completion_tokens ?? 0 } : null,
     reply,
     tool_trace: result?.tool_trace ?? [],
     cart: result && !error ? { items, total, eta_minutes: etaMinutes } : null,
@@ -322,6 +354,7 @@ const responses = records.filter((record) => record.outcome !== 'error');
 const measuredCosts = records
   .map((record) => record.cost_usd)
   .filter((value): value is number => value !== null);
+const measuredUsage = records.map((record) => record.usage).filter((value) => value !== null);
 const report = {
   evaluation_version: 2,
   run_mode: runMode,
@@ -357,8 +390,15 @@ const report = {
     ? measuredCosts.reduce((sum, cost) => sum + cost, 0)
     : null,
   cost_measurements: measuredCosts.length,
-  cost_unavailable_reason: measuredCosts.length === records.length
-    ? null : 'Some responses had no configured token pricing or failed before usage was returned.',
+  usage_measurements: measuredUsage.length,
+  input_tokens_measured: measuredUsage.reduce((sum, usage) => sum + usage.prompt_tokens, 0),
+  output_tokens_measured: measuredUsage.reduce((sum, usage) => sum + usage.completion_tokens, 0),
+  usage_unavailable_reason: measuredUsage.length === records.length
+    ? null : 'Some turns had no provider token usage or failed before usage was returned.',
+  cost_unavailable_reason: measuredCosts.length === records.length ? null :
+    measuredUsage.length && measuredCosts.length < measuredUsage.length
+      ? 'Provider token usage was available, but verified input/output pricing was not configured for every measured turn.'
+      : 'Some turns had no provider token usage; unmeasured cost remains null.',
   results: records,
 };
 

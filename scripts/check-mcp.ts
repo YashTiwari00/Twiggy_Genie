@@ -146,6 +146,17 @@ try {
   });
   assert.ok(dairyFreeMenu.dishes.every((dish: { allergens: string[] }) => !dish.allergens.includes('dairy')));
   await reject(b, 'add_to_cart', { dish_id: dairyDish.id, excluded_allergens: ['dairy'] });
+  const mildDish = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d
+    JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.veg_type = 'veg'
+      AND d.spice_level < 2 AND d.allergens NOT LIKE '%peanut%' LIMIT 1`)
+    .get() as { id: string; restaurant_id: string };
+  assert.ok(mildDish);
+  const spicyMenu = await call(b, 'get_menu', {
+    restaurant_id: mildDish.restaurant_id, min_spice: 2,
+  });
+  assert.ok(spicyMenu.dishes.every((dish: { spice_level: number }) => dish.spice_level >= 2));
+  await reject(b, 'add_to_cart', { dish_id: mildDish.id, min_spice: 2 });
 
   console.log('Phase 2 MCP checks passed: real HTTP client, eight schemas, auth, safety, isolation, confirmation lifecycle, high-value approval.');
 } finally {
