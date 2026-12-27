@@ -52,10 +52,22 @@ const responseSchema = z.object({
   }).optional(),
 });
 
-export function ensureProviderConfigured() {
-  if (!process.env.GENIE_API_KEY || !process.env.GENIE_MODEL) {
-    throw new Error('Genie needs GENIE_API_KEY and GENIE_MODEL configured before chat is available.');
+export function isProviderConfigured() {
+  if (process.env.NVIDIA_API_KEY || process.env.NVIDIA_MODEL) {
+    return Boolean(process.env.NVIDIA_API_KEY && process.env.NVIDIA_MODEL);
   }
+  return Boolean(process.env.GENIE_API_KEY && process.env.GENIE_MODEL);
+}
+
+export function ensureProviderConfigured() {
+  if (!isProviderConfigured()) {
+    throw new Error('Genie needs NVIDIA_API_KEY and NVIDIA_MODEL, or GENIE_API_KEY and GENIE_MODEL, configured before chat is available.');
+  }
+}
+
+export function selectedProviderModel() {
+  return process.env.NVIDIA_API_KEY || process.env.NVIDIA_MODEL
+    ? process.env.NVIDIA_MODEL ?? null : process.env.GENIE_MODEL ?? null;
 }
 
 export async function callProvider(
@@ -64,30 +76,38 @@ export async function callProvider(
   tools: UserTool[],
 ) {
   ensureProviderConfigured();
-  const baseUrl = (process.env.GENIE_API_BASE_URL ?? 'https://api.groq.com/openai/v1')
+  const useNvidia = Boolean(process.env.NVIDIA_API_KEY && process.env.NVIDIA_MODEL);
+  const apiKey = useNvidia ? process.env.NVIDIA_API_KEY : process.env.GENIE_API_KEY;
+  const model = useNvidia ? process.env.NVIDIA_MODEL : process.env.GENIE_MODEL;
+  const baseUrl = (useNvidia
+    ? process.env.NVIDIA_BASE_URL ?? 'https://integrate.api.nvidia.com/v1'
+    : process.env.GENIE_API_BASE_URL ?? 'https://api.groq.com/openai/v1')
     .replace(/\/+$/, '');
   let response: Response;
   try {
     response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${process.env.GENIE_API_KEY}`,
+        Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: process.env.GENIE_MODEL,
+        model,
+        stream: false,
         temperature: 0.2,
-        parallel_tool_calls: false,
+        ...(!useNvidia ? { parallel_tool_calls: false } : {}),
         messages: [{ role: 'system', content: systemPrompt }, ...messages],
-        tools: tools.map((tool) => ({
-          type: 'function',
-          function: {
-            name: tool.name,
-            description: tool.description,
-            parameters: z.toJSONSchema(z.object(tool.inputSchema)),
-          },
-        })),
-        tool_choice: 'auto',
+        ...(tools.length ? {
+          tools: tools.map((tool) => ({
+            type: 'function',
+            function: {
+              name: tool.name,
+              description: tool.description,
+              parameters: z.toJSONSchema(z.object(tool.inputSchema)),
+            },
+          })),
+          tool_choice: 'auto',
+        } : {}),
       }),
       signal: AbortSignal.timeout(45_000),
     });

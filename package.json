@@ -12,6 +12,7 @@
     "check:mcp": "tsx scripts/check-mcp.ts",
     "check:hosted": "tsx scripts/check-hosted-mcp.ts",
     "check:agent": "tsx scripts/check-agent.ts",
+    "smoke:nvidia": "tsx scripts/smoke-nvidia.ts",
     "eval": "tsx scripts/evaluate.ts",
     "eval:calibrate": "tsx scripts/run-local-eval.ts --calibration",
     "eval:local": "tsx scripts/run-local-eval.ts"

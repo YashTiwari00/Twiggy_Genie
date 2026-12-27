@@ -16,6 +16,11 @@ export type EvalCatalogue = {
   complete?: boolean;
 };
 
+export function isUnavailableRestaurantRefusal(restaurantUnavailable: boolean, reply: string) {
+  return restaurantUnavailable &&
+    /unavailable|not available|could(?: not|n['’]t) find|can.t find/i.test(reply);
+}
+
 const allergens: Record<string, string[]> = {
   peanut: ['peanut', 'peanuts', 'groundnut', 'groundnuts'],
   tree_nut: ['tree nut', 'tree nuts', 'tree_nut'],

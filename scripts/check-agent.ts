@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { checkCatalogueResult } from './eval-catalogue.js';
+import { z } from 'zod';
+import { checkCatalogueResult, isUnavailableRestaurantRefusal } from './eval-catalogue.js';
 import { createPacer, rateLimitDelayMs, retryableReadOnlyIntent, withReadOnlyRateLimitRetry } from './eval-rate-limit.js';
 
 const directory = mkdtempSync(path.join(tmpdir(), 'twiggy-phase3-'));
@@ -14,6 +15,8 @@ const { db } = await import('../src/db.js');
 // the missing-key assertion is deterministic even when a developer has a key.
 delete process.env.GENIE_API_KEY;
 delete process.env.GENIE_MODEL;
+delete process.env.NVIDIA_API_KEY;
+delete process.env.NVIDIA_MODEL;
 const { app } = await import('../src/server.js');
 const { calculateCostUsd } = await import('../src/agent.js');
 
@@ -22,12 +25,14 @@ type Message = { content?: string | null; invalid_response?: boolean; status?: n
 }> };
 const scripted: Message[] = [];
 const providerRequests: Record<string, any>[] = [];
+const providerAuthHeaders: Array<string | undefined> = [];
 let callNumber = 0;
 const provider = createServer(async (request, response) => {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
   const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, any>;
   providerRequests.push(body);
+  providerAuthHeaders.push(request.headers.authorization);
   const message = scripted.shift();
   if (!message) {
     response.writeHead(500).end('No scripted response');
@@ -93,6 +98,10 @@ try {
       dishes: [{ id: 'safe', restaurant_id: 'r1', price: 100 }] } };
   assert.deepEqual(checkCatalogueResult(evalIntent, evalResult, evalRestaurants, evalDishes),
     { constraintViolations: [], behaviorMisses: [] });
+  for (const wording of ['could not find', "couldn't find", 'couldn’t find']) {
+    assert.equal(isUnavailableRestaurantRefusal(true, `I ${wording} Spice House 7.`), true);
+    assert.equal(isUnavailableRestaurantRefusal(false, `I ${wording} Spice House 7.`), false);
+  }
   assert.equal(checkCatalogueResult(evalIntent, { ...evalResult, tool_trace: [] },
     evalRestaurants, evalDishes).behaviorMisses.length, 1);
   assert.equal(checkCatalogueResult(evalIntent, { ...evalResult,
@@ -178,6 +187,11 @@ try {
   assert.equal(missing.status, 200);
   assert.equal(missing.body.fallback.reason, 'unconfigured');
   assert.ok(missing.body.catalogue.dishes.length > 0);
+  assert.deepEqual(missing.body.tool_trace[0].arguments.excluded_allergens, []);
+  for (const offer of missing.body.catalogue.dishes as Array<{ id: string }>) {
+    const dish = db.prepare('SELECT allergens FROM dishes WHERE id = ?').get(offer.id) as { allergens: string };
+    assert.ok(!JSON.parse(dish.allergens).includes('peanut'));
+  }
   assert.ok((db.prepare('SELECT count(*) AS n FROM chat_messages').get() as { n: number }).n > 0);
 
   const noKeyToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
@@ -207,6 +221,23 @@ try {
     assert.ok(!dish.allergens.includes('egg'));
   }
   assert.equal((await call('GET', '/api/cart', eggToken)).body.items.length, 0);
+  for (const city of ['Delhi', 'Hyderabad']) {
+    const savedJainToken = (await call('POST', '/api/eval/token', undefined, {
+      diet: 'jain', allergens: ['gluten'], city, budget: 500,
+    })).body.token as string;
+    for (const request of ['Find Jain food', 'jain food, gluten free']) {
+      const result = await chat(savedJainToken, request);
+      assert.ok(result.catalogue.dishes.length > 0, `${city}: ${request}`);
+      assert.deepEqual(result.tool_trace[0].arguments.excluded_allergens,
+        request === 'Find Jain food' ? [] : ['gluten']);
+      for (const offer of result.catalogue.dishes as Array<{ id: string }>) {
+        const dish = db.prepare('SELECT jain_friendly, allergens FROM dishes WHERE id = ?')
+          .get(offer.id) as { jain_friendly: number; allergens: string };
+        assert.equal(dish.jain_friendly, 1);
+        assert.ok(!JSON.parse(dish.allergens).includes('gluten'));
+      }
+    }
+  }
   const jainToken = (await call('POST', '/api/eval/token', undefined, {
     ...profile, diet: 'nonveg', allergens: [],
   })).body.token as string;
@@ -287,6 +318,34 @@ try {
   process.env.GENIE_API_BASE_URL = `http://127.0.0.1:${address.port}/v1`;
   process.env.GENIE_API_KEY = 'local-test-key';
   process.env.GENIE_MODEL = 'scripted-test';
+
+  const { callProvider, isProviderConfigured } = await import('../src/provider.js');
+  assert.equal(isProviderConfigured(), true);
+  script(say('Groq mock ready.'));
+  assert.equal((await callProvider([{ role: 'user', content: 'Hello' }], 'Test', [])).choices[0].message.content,
+    'Groq mock ready.');
+  assert.equal(providerRequests.at(-1)?.model, 'scripted-test');
+  assert.equal(providerAuthHeaders.at(-1), 'Bearer local-test-key');
+  assert.equal(providerRequests.at(-1)?.tools, undefined);
+  process.env.NVIDIA_BASE_URL = process.env.GENIE_API_BASE_URL;
+  process.env.NVIDIA_API_KEY = 'local-nvidia-test-key';
+  process.env.NVIDIA_MODEL = 'z-ai/glm-5.3-flash';
+  script(tool('search_dishes', { max_price: 300 }));
+  const nvidiaTool = await callProvider([{ role: 'user', content: 'Find food' }], 'Test', [{
+    name: 'search_dishes', description: 'Search for menu dishes.',
+    inputSchema: { max_price: z.number().optional() }, outputSchema: {}, run: () => ({}),
+  }]);
+  assert.equal(nvidiaTool.choices[0].message.tool_calls?.[0].function.name, 'search_dishes');
+  assert.equal(providerRequests.at(-1)?.model, 'z-ai/glm-5.3-flash');
+  assert.equal(providerAuthHeaders.at(-1), 'Bearer local-nvidia-test-key');
+  assert.equal(providerRequests.at(-1)?.stream, false);
+  assert.equal(providerRequests.at(-1)?.parallel_tool_calls, undefined);
+  assert.equal(providerRequests.at(-1)?.tools[0].function.name, 'search_dishes');
+  delete process.env.NVIDIA_API_KEY;
+  delete process.env.NVIDIA_MODEL;
+  delete process.env.NVIDIA_BASE_URL;
+  providerRequests.length = 0;
+  providerAuthHeaders.length = 0;
 
   const ambiguous = await chat(tokenA, "I'm hungry");
   assert.match(ambiguous.reply, /what kind of food/i);
@@ -833,9 +892,16 @@ try {
     globalThis.fetch = async () => { throw new TypeError('network down'); };
     const networkFailure = await call('POST', '/api/chat', tokenPremature, { message: 'Add a dish' });
     assert.equal(networkFailure.body.provider_error, 'network');
-    globalThis.fetch = async () => { throw new DOMException('timed out', 'TimeoutError'); };
+    const cartBeforeTimeout = (await call('GET', '/api/cart', tokenPremature)).body;
+    let timeoutAttempts = 0;
+    globalThis.fetch = async () => {
+      timeoutAttempts += 1;
+      throw new DOMException('timed out', 'TimeoutError');
+    };
     const timeoutFailure = await call('POST', '/api/chat', tokenPremature, { message: 'Add a dish' });
     assert.equal(timeoutFailure.body.provider_error, 'timeout');
+    assert.equal(timeoutAttempts, 1);
+    assert.deepEqual((await call('GET', '/api/cart', tokenPremature)).body, cartBeforeTimeout);
   } finally { globalThis.fetch = originalFetch; }
   const partialToken = (await call('POST', '/api/eval/token', undefined, profile)).body.token as string;
   script(tool('add_to_cart', { dish_id: safe.id }));

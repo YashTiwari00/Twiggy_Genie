@@ -80,14 +80,21 @@ try {
       AND d.allergens NOT LIKE '%peanut%' AND d.price < 250 ORDER BY d.price LIMIT 1`).get() as { id: string; restaurant_id: string; price: number };
   const otherCity = db.prepare(`SELECT r.id FROM restaurants r WHERE r.city <> 'Bengaluru' AND r.is_open = 1 LIMIT 1`).get() as { id: string };
   const closed = db.prepare(`SELECT r.id FROM restaurants r WHERE r.city = 'Bengaluru' AND r.is_open = 0 LIMIT 1`).get() as { id: string };
-  const peanut = db.prepare(`SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
-    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.allergens LIKE '%peanut%' LIMIT 1`).get() as { id: string };
+  const peanut = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.allergens LIKE '%peanut%' LIMIT 1`).get() as { id: string; restaurant_id: string };
   const closedDish = db.prepare('SELECT id FROM dishes WHERE restaurant_id = ? LIMIT 1').get(closed.id) as { id: string };
   const otherDish = db.prepare('SELECT id FROM dishes WHERE restaurant_id = ? LIMIT 1').get(otherCity.id) as { id: string };
   assert.ok(safe && otherCity && closed && peanut && closedDish && otherDish);
   const menu = await call(a, 'get_menu', { restaurant_id: safe.restaurant_id });
   assert.ok(menu.dishes.some((dish: { id: string }) => dish.id === safe.id));
   assert.ok(menu.dishes.every((dish: { veg_type: string; allergens: string[] }) => dish.veg_type === 'veg' && !dish.allergens.some((x) => x.toLowerCase().startsWith('peanut'))));
+  assert.equal((await call(a, 'search_restaurants', { query: 'Peanut Chikki' })).restaurants.length, 0);
+  const savedAllergyDishes = await call(a, 'search_dishes', { max_price: 250 });
+  assert.ok(savedAllergyDishes.dishes.length > 0);
+  assert.ok(savedAllergyDishes.dishes.every((dish: { allergens: string[] }) => !dish.allergens.includes('peanut')));
+  const savedAllergyMenu = await call(a, 'get_menu', { restaurant_id: peanut.restaurant_id });
+  assert.ok(savedAllergyMenu.dishes.every((dish: { allergens: string[] }) => !dish.allergens.includes('peanut')));
+  assert.ok(!savedAllergyMenu.dishes.some((dish: { id: string }) => dish.id === peanut.id));
   await reject(a, 'get_menu', { restaurant_id: otherCity.id });
   await reject(a, 'get_menu', { restaurant_id: closed.id });
   await reject(a, 'add_to_cart', { dish_id: peanut.id });

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { db } from './db.js';
 import { executeUserTool, createUserTools } from './userTools.js';
 import { canonicalAllergens, getSafeDish, requestDishFilters, requestedAllergens, requestsVegetarian, type AuthenticatedProfile } from './domain.js';
-import { callProvider, ensureProviderConfigured, ProviderError, type ProviderMessage } from './provider.js';
+import { callProvider, ensureProviderConfigured, isProviderConfigured, ProviderError, type ProviderMessage } from './provider.js';
 
 type ConfirmationState = {
   pending_confirmation_id: string | null;
@@ -588,7 +588,7 @@ function catalogueDiscovery(
   const list = foodList(userText, user, found.dishes, restaurants,
     false, new Set(), new Set(), undefined, false, found.complete);
   const saved = saveOffers(user.id, sessionId, list.offered, budget, eta, userText);
-  const noKey = !process.env.GENIE_API_KEY || !process.env.GENIE_MODEL;
+  const noKey = !isProviderConfigured();
   const retry = providerError?.retryAfterSeconds
     ? ` Try live Genie again after ${providerError.retryAfterSeconds} seconds.` : '';
   const answer = providerError
@@ -918,7 +918,7 @@ export async function runChatTurn(
     }], startedAt);
   }
 
-  if (isFoodDiscovery(userText) && (!process.env.GENIE_API_KEY || !process.env.GENIE_MODEL)) {
+  if (isFoodDiscovery(userText) && !isProviderConfigured()) {
     saveMessage(user.id, sessionId, { role: 'user', content: userText });
     return catalogueDiscovery(user, sessionId, userText, startedAt);
   }

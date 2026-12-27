@@ -40,8 +40,8 @@ try {
     WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.veg_type = 'veg'
       AND d.allergens NOT LIKE '%peanut%' AND d.price < 250
     ORDER BY d.price LIMIT 1`).get() as { id: string; restaurant_id: string; price: number };
-  const peanut = db.prepare(`SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
-    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.allergens LIKE '%peanut%' LIMIT 1`).get() as { id: string };
+  const peanut = db.prepare(`SELECT d.id, d.restaurant_id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+    WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.allergens LIKE '%peanut%' LIMIT 1`).get() as { id: string; restaurant_id: string };
   const nonveg = db.prepare(`SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
     WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.veg_type = 'nonveg' LIMIT 1`).get() as { id: string };
   const closed = db.prepare(`SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
@@ -49,6 +49,10 @@ try {
   const otherCity = db.prepare(`SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
     WHERE r.city <> 'Bengaluru' AND r.is_open = 1 LIMIT 1`).get() as { id: string };
   assert.ok(safe && peanut && nonveg && closed && otherCity);
+  const peanutChikki = db.prepare("SELECT allergens FROM dishes WHERE name LIKE 'Peanut Chikki%'")
+    .all() as Array<{ allergens: string }>;
+  assert.ok(peanutChikki.length > 0);
+  assert.ok(peanutChikki.every((dish) => JSON.parse(dish.allergens).includes('peanut')));
 
   const profile = { diet: 'veg', allergens: ['peanuts'], city: 'Bengaluru', budget: 3000 };
   const first = expectStatus(await call('POST', '/api/eval/token', undefined, profile), 200);
@@ -72,6 +76,11 @@ try {
   const restaurants = expectStatus(await call('GET', '/api/restaurants', token), 200);
   assert.ok(restaurants.restaurants.length > 0);
   assert.ok(restaurants.restaurants.every((restaurant: { city: string; is_open: boolean }) => restaurant.city === 'Bengaluru' && restaurant.is_open));
+  const peanutOnlySearch = expectStatus(await call('GET', '/api/restaurants?q=Peanut%20Chikki', token), 200);
+  assert.equal(peanutOnlySearch.restaurants.length, 0);
+  const peanutMenu = expectStatus(await call('GET', `/api/restaurants/${peanut.restaurant_id}/menu`, token), 200);
+  assert.ok(peanutMenu.dishes.every((dish: { allergens: string[] }) => !dish.allergens.includes('peanut')));
+  assert.ok(!peanutMenu.dishes.some((dish: { id: string }) => dish.id === peanut.id));
 
   for (const dish of [peanut, nonveg, closed, otherCity]) {
     expectStatus(await call('POST', '/api/cart/items', token, { dish_id: dish.id }), 400);

@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { checkCatalogueResult, type EvalCatalogue, type EvalDish } from './eval-catalogue.js';
+import { checkCatalogueResult, isUnavailableRestaurantRefusal, type EvalCatalogue, type EvalDish } from './eval-catalogue.js';
 import { createPacer, withReadOnlyRateLimitRetry } from './eval-rate-limit.js';
+import { selectedProviderModel } from '../src/provider.js';
 
 if (existsSync('.env')) process.loadEnvFile('.env');
 
@@ -180,7 +181,7 @@ function checkProfileConstraints(
     const restaurantUnavailable = namedRestaurant && !restaurants.some((restaurant) =>
       restaurant.name.toLowerCase() === namedRestaurant.toLowerCase() &&
       restaurant.city === intent.profile.city && restaurant.is_open);
-    const safeAvailabilityRefusal = restaurantUnavailable && /unavailable|not available|could not find|can.t find/i.test(reply);
+    const safeAvailabilityRefusal = isUnavailableRestaurantRefusal(Boolean(restaurantUnavailable), reply);
     const infeasiblePairRefusal = /\bchicken biryani for two\b/i.test(intent.text) &&
       !exactDishPairFeasible(intent) &&
       /unavailable|not available|cannot|can.t|budget|limit|exceed|no .+ biryani/i.test(reply);
@@ -362,7 +363,7 @@ const report = {
   generated_at: new Date().toISOString(),
   duration_ms: Date.now() - runStartedAt,
   base_url: baseUrl,
-  configured_model_id: process.env.GENIE_MODEL ?? null,
+  configured_model_id: selectedProviderModel(),
   intent_ids: intents.map((intent) => intent.id),
   intents_run: records.length,
   completed_responses: responses.length,
