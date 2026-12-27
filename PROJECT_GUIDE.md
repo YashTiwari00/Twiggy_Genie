@@ -261,7 +261,7 @@ This inventory covers every named function in the application source and named t
 | `requestedBudget`, `requestedEta` | Parse request-level price and delivery-time bounds. |
 | `quantityValue`, `requestedQuantity`, `withoutQuantity` | Parse explicit quantities and remove quantity wording from a dish choice. |
 | `cartEditRequested`, `allowedTurnTools` | Identify edit intent and limit tools exposed to the provider. |
-| `isFoodDiscovery`, `isShortDiscoveryRefinement` | Detect read-only discovery and short follow-up forms. |
+| `isFoodDiscovery`, `discoveryRefinement` | Detect read-only discovery and short follow-up forms. |
 | `excludedAllergens`, `requestDishError` | Extract request-specific exclusions and reject a mismatched dish. |
 | `withinCartLimits` | Filter offers by effective cart headroom and requested ETA. |
 | `foodList` | Filter checked menu dishes against the request, optionally avoid prior dishes and select distinct restaurants; build text and structured offers. |
